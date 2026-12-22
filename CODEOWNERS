@@ -1,0 +1,71 @@
+# GitHub code owners: each rule is a path pattern followed by space-separated
+# GitHub usernames (@user) or organization teams (@org/team).
+# Owners must have write access to the PR's base repository. A fork does not
+# inherit its upstream repository's collaborator permissions.
+# Review requests use this file from the PR's base branch, not its head branch.
+# The last matching rule wins; specific rules replace the default owners.
+# https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Default owners for paths without a more specific rule.
+* @suteng @qingjunzhu @liuxz0801 @Zjunyuan2026 @fuhualee @Alan-zr @Milesld
+
+# The maintainers of hyper_rl/
+/hyper_rl/agentic/ @liuxz0801 @huangziling996 @Zjunyuan2026
+/hyper_rl/algorithm/ @Eternity666 @Zjunyuan2026
+/hyper_rl/async_runtime/ @Milesld @Zjunyuan2026 @boxiao03
+/hyper_rl/config/   @boxiao03 @Zjunyuan2026 @huangziling996
+/hyper_rl/data/   @boxiao03 @Zjunyuan2026
+/hyper_rl/distillation/ @liuxz0801 @Zjunyuan2026
+/hyper_rl/reward_model/ @Eternity666 @huangziling996
+/hyper_rl/rollout/ @Milesld @Zjunyuan2026 @boxiao03 @Alan-zr
+/hyper_rl/tool_protocol/ @Milesld @Zjunyuan2026 @boxiao03
+/hyper_rl/trainer/ @Milesld @Zjunyuan2026 @Alan-zr
+/hyper_rl/unified_execution/ @yangzhenzhang02 @Zjunyuan2026
+/hyper_rl/utils/ @Milesld @boxiao03 @huangziling996
+/hyper_rl/weight_sync/ @Milesld @boxiao03 @huangziling996
+/hyper_rl/workers/ @Milesld @Zjunyuan2026 @fuhualee
+
+
+
+# The maintainers of examples/
+/examples/code/ @Milesld @Zjunyuan2026
+/examples/colocate_async/ @Eternity666 @Zjunyuan2026
+/examples/consistency/ @Milesld @Zjunyuan2026
+/examples/distillation/  @Milesld @boxiao03 @Zjunyuan2026
+/examples/fully_async/  @Milesld @boxiao03
+/examples/gsm8k/ @Milesld @Zjunyuan2026 @boxiao03
+/examples/search_r1/ @Milesld @fuhualee
+/examples/swe_smith/ @Milesld @Zjunyuan2026
+
+
+# The maintainers of docker/
+/docker/ @Zjunyuan2026 
+
+# The maintainers of docs/
+/docs/ @Milesld @boxiao03  @huangziling996
+
+# The maintainers of scripts/
+/scripts/ @Milesld @boxiao03  @huangziling996
+
+
+
+# The maintainers of tests.
+/tests/ @Zjunyuan2026 
+/tests/common/ @Zjunyuan2026
+/tests/ut/  @boxiao03 @Milesld
+/tests/st/  @boxiao03 @Milesld
+/tests/support/  @fuhualee 
+
+
+# The maintainers of other code directories.
+/.jenkins/ @Zjunyuan2026
+/requirements.txt  @Zjunyuan2026
+
+# Python packaging and dependency management.
+/pyproject.toml @Zjunyuan2026
+/uv.lock @Zjunyuan2026
+/setup.py @Zjunyuan2026
+
+
+
+
