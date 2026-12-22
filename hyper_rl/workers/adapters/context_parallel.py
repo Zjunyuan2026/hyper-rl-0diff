@@ -42,16 +42,18 @@ def compute_cp_token_log_probs(model: Any, sequences: torch.Tensor, attention_ma
     context = DataLoaderParallelContext(cp_rank=cp_mesh.get_local_rank(), cp_world_size=cp_mesh.size())
     # Shift on the global sequence before sharding: the last query on one rank
     # still predicts the first token on the next rank, rather than losing it.
-    batch = CPBatchSharder(context).shard({
-        "input_ids": sequences, "labels": functional.pad(sequences[:, 1:], (0, 1)),
-    })
-    length = batch["input_ids"].shape[1]
-    start = context.cp_rank * length
-    positions = torch.arange(start, start + length, device=sequences.device).unsqueeze(0)
-    # Inputs and positions are local, but the attention adapter needs the global
-    # padding mask to pack each query's full document prefix after K/V gather.
-    outputs = model(input_ids=batch["input_ids"], attention_mask=attention_mask,
-                    position_ids=positions, use_cache=False)
+    batch = {"input_ids": sequences, "labels": functional.pad(sequences[:, 1:], (0, 1))}
+    prepare = getattr(model, "rl_prepare_cp_batch", None)
+    if prepare is not None:
+        batch, inputs = prepare(batch, attention_mask, context)
+    else:
+        # GQA needs the global padding mask to pack each query's full prefix after K/V gather.
+        batch = CPBatchSharder(context).shard(batch)
+        length = batch["input_ids"].shape[1]
+        start = context.cp_rank * length
+        positions = torch.arange(start, start + length, device=sequences.device).unsqueeze(0)
+        inputs = {"attention_mask": attention_mask, "position_ids": positions}
+    outputs = model(input_ids=batch["input_ids"], use_cache=False, **inputs)
     logits = outputs["logits"] if isinstance(outputs, dict) else outputs.logits
     if logits.shape[:2] != batch["input_ids"].shape:
         raise ValueError("CP logits must preserve the local sequence coordinates")

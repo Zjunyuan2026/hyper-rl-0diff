@@ -930,8 +930,12 @@ class VLLMGenerationEngine:
         if int(self._config.get("context_parallel_size", 1)) > 1:
             command.extend(("--prefill-context-parallel-size", str(self._config["context_parallel_size"]),
                             "--decode-context-parallel-size", "1"))
-            # HP continues owning embedding/LM-head weights and their TP layouts.
+            # PCP peers reload identical TP shards through the same publication plan.
             additional_config["enable_pcp_embedding_lmhead_weight_sharding"] = False
+            if self._unified_execution is None:
+                if self._rollout_model.family != "deepseek_v41" or self._deployment != "colocated":
+                    raise ValueError("Native PCP requires colocated DeepSeek-V4.1 rollout")
+                additional_config["enable_pcp_o_proj_weight_sharding"] = False
         if self._deployment == "colocated":
             command.append("--enable-sleep-mode")
             additional_config["weight_nz_mode"] = 0
@@ -1007,9 +1011,13 @@ class VLLMGenerationEngine:
             raise ValueError("Unified Level 3 conflicts with inherited VLLM_BATCH_INVARIANT=1")
         server_environment = os.environ.copy()
         configure_inference_cpu_threads(server_environment)
-        if (int(self._config.get("context_parallel_size", 1)) > 1
-                or (self._config.get("enable_return_routed_experts") and uses_v2_router_capture())):
+        pcp_enabled = int(self._config.get("context_parallel_size", 1)) > 1
+        if pcp_enabled or (self._config.get("enable_return_routed_experts") and uses_v2_router_capture()):
             server_environment["VLLM_USE_V2_MODEL_RUNNER"] = "1"
+        if pcp_enabled and self._rollout_model.family == "deepseek_v41":
+            # Ascend 0.30 gathers router logits across DP and PCP, but MRV2's
+            # skip-padding mask still describes local rows. Route padded rows too.
+            server_environment["VLLM_MOE_SKIP_PADDING"] = "0"
         for variable in _DISTRIBUTED_ENVIRONMENT_VARIABLES:
             server_environment.pop(variable, None)
         server_environment.pop("HYPER_RL_CONSISTENCY_PROFILE", None)

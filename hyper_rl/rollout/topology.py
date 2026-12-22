@@ -173,8 +173,6 @@ def worker_tensor_parallel_size(config: Mapping[str, object]) -> int:
         raise ValueError("rollout.vllm.decode_context_parallel_size must be 1; DCP is not integrated")
     if _parallel_axis(config, "context_parallel_size") not in (1, 2, 4):
         raise ValueError("rollout.vllm.context_parallel_size supports PCP1/PCP2/PCP4 only")
-    if _parallel_axis(config, "context_parallel_size") > 1 and config.get("model_implementation") != "unified":
-        raise ValueError("rollout PCP requires model_implementation=unified")
     return _parallel_axis(config, "tensor_parallel_size")
 
 

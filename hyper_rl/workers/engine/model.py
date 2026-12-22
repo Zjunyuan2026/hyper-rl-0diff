@@ -43,9 +43,9 @@ from typing import Any, Iterator, Mapping, Optional
 import torch
 from transformers import AutoTokenizer
 
-from hyper_rl.workers.adapters.moe_rotary import rebuild_qwen3_moe_rotary_state
-
 from hyper_parallel import HSDPModule
+from hyper_rl.workers.adapters import deepseek_v41
+from hyper_rl.workers.adapters.moe_rotary import rebuild_qwen3_moe_rotary_state
 
 _TRANSFORMERS_BUILTIN_ATTENTION = "transformers_builtin"
 
@@ -253,11 +253,21 @@ def build_role_model(
     return model
 
 
+def _bind_deepseek_forward(model: torch.nn.Module, mesh: object, is_v41: bool) -> None:
+    """Select CP sharding or align packed tokens for the dense DeepSeek adapter."""
+    if is_v41 and mesh.cp_size > 1:
+        deepseek_v41.bind_context_parallel(model, mesh)
+        return
+    align = is_v41 and (mesh.sequence_parallel or mesh.ep_size > 1)
+    deepseek_v41.bind_dense_batch_forward(model, sequence_multiple=mesh.tp_size if align else 1)
+
+
 def _prepare_role_model(
     model: torch.nn.Module, distributed_setup: object, token_log_probs_mode: str, token_log_probs_chunk_size: int,
 ) -> None:
     """Apply model-specific setup before binding the optional chunked log-probability head."""
-    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    config = getattr(model, "config", None)
+    model_type = getattr(config, "model_type", None)
     if model_type == "qwen3_moe" and not hasattr(model, "unified_sequence_multiple"):
         # Native TP-extend-EP also splits tokens; preserve unified models' existing declaration.
         # Model families import role construction during initialization.
@@ -269,16 +279,10 @@ def _prepare_role_model(
         )
     if model_type == "qwen3_moe" and not getattr(model, "_rl_rope_materialization_registered", False):
         rebuild_qwen3_moe_rotary_state(model)
-    if getattr(getattr(model, "config", None), "architectures", ()) and (
-            "DeepseekV41ForCausalLM" in model.config.architectures
-            or "DeepseekV4ForCausalLM" in model.config.architectures):
-        # V4(.1) consumes packed cu_seq_lens streams; RL batches stay dense here.
-        from hyper_rl.workers.adapters.deepseek_v41 import bind_dense_batch_forward  # pylint: disable=C0415
-
-        mesh = distributed_setup.mesh_context
-        align = "DeepseekV41ForCausalLM" in model.config.architectures and (mesh.sequence_parallel or mesh.ep_size > 1)
-        multiple = mesh.tp_size if align else 1
-        bind_dense_batch_forward(model, sequence_multiple=multiple)
+    architectures = getattr(config, "architectures", None) or ()
+    is_v41 = NATIVE_DEEPSEEK_V41_ARCHITECTURE in architectures
+    if is_v41 or NATIVE_DEEPSEEK_V4_ARCHITECTURE in architectures:
+        _bind_deepseek_forward(model, distributed_setup.mesh_context, is_v41)
     if token_log_probs_mode == "selected_chunked" or (token_log_probs_mode == "auto" and model_type == "qwen3_5_text"):
         # policy exports Actor, whose rollout imports this module during package initialization.
         from hyper_rl.workers.adapters.log_probs import bind_token_log_probs  # pylint: disable=C0415

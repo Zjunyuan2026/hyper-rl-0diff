@@ -40,6 +40,7 @@ rollout:
     model_implementation: native
     model_path: /models/DeepSeek-V41-tiny-4L-4E-vllm
     tensor_parallel_size: 1
+    context_parallel_size: 1
     weight_sync:
       strategy: full_gather
       bucket_size_mb: 128
@@ -186,6 +187,7 @@ train:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.CompressedSparseAttention2
+        main_kv_comm: all_to_all_v
   - match: '*.mlp.forward'
     when: ep
     region_dispatch: false

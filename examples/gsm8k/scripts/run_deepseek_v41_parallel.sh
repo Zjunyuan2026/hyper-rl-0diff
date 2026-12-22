@@ -3,18 +3,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 if [[ $# != 4 ]]; then
-    echo "Usage: bash $0 TRAIN_DP TRAIN_TP ROLLOUT_DP ROLLOUT_TP" >&2
+    echo "Usage: CP=1|2|4 PCP=1|2|4 bash $0 TRAIN_DP TRAIN_TP ROLLOUT_DP ROLLOUT_TP" >&2
     exit 2
 fi
 dp=$1 tp=$2 rdp=$3 rtp=$4
+cp_size=${CP:-1}
+pcp_size=${PCP:-1}
+[[ $cp_size =~ ^(1|2|4)$ ]] || { echo "CP must be 1, 2 or 4" >&2; exit 2; }
+[[ $pcp_size =~ ^(1|2|4)$ ]] || { echo "PCP must be 1, 2 or 4" >&2; exit 2; }
 prompts=${GLOBAL_PROMPTS:-8}
 steps=${STEPS:-3}
 for n in "$@" "$prompts" "$steps"; do
     [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "Expected positive integer, got $n" >&2; exit 2; }
 done
-world=$((dp * tp))
-if ((world <= 1 || prompts % dp)); then
-    echo "Require train DP*TP > 1 and GLOBAL_PROMPTS divisible by train DP" >&2
+world=$((dp * tp * cp_size))
+if ((world <= 1 || world != rdp * rtp * pcp_size || prompts % dp)); then
+    echo "Require train DP*TP*CP = rollout DP*TP*PCP > 1 and GLOBAL_PROMPTS divisible by train DP" >&2
     exit 2
 fi
 export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-$(seq -s, 0 $((world - 1)))}
@@ -33,8 +37,9 @@ export HYPER_RL_VLLM_LEADER_FIRST=1
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 mode=${MODE:-train}
 config=examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml
-args=("$config" "--train.accelerator.dp_shard=$dp" "--train.accelerator.tp=$tp"
+args=("$config" "--train.accelerator.dp_shard=$dp" "--train.accelerator.tp=$tp" "--train.accelerator.cp=$cp_size"
     "--rollout.vllm.data_parallel_size=$rdp" "--rollout.vllm.tensor_parallel_size=$rtp"
+    "--rollout.vllm.context_parallel_size=$pcp_size"
     "--train.prompt_batch_size=$((prompts / dp))"
     "--train.max_steps=$steps" --evaluation.enabled=false --logging.log_samples=0)
 entry=scripts/train_rl.py
@@ -55,10 +60,10 @@ logs=$(cd "$logs" && pwd -P)
 work="$logs/runtime"
 (umask 077 && mkdir "$work") || { echo "Cannot create $work. Check active jobs or choose a new LOG_DIR." >&2; exit 1; }
 trap 'rm -rf -- "$work"' EXIT
-log="$logs/${mode}_t${dp}x${tp}_r${rdp}x${rtp}_$(date +%Y%m%d_%H%M%S)_$$.log"
+log="$logs/${mode}_t${dp}x${tp}_cp${cp_size}_r${rdp}x${rtp}_pcp${pcp_size}_$(date +%Y%m%d_%H%M%S)_$$.log"
 args+=("--train.checkpoint.output_dir=$logs/checkpoints" "--logging.wandb.directory=$logs/wandb")
 {
-    echo "[DeepSeek V4.1] $mode devices=$ASCEND_RT_VISIBLE_DEVICES train=$dp*$tp rollout=$rdp*$rtp"
+    echo "[DeepSeek V4.1] $mode devices=$ASCEND_RT_VISIBLE_DEVICES train=$dp*$tp*$cp_size rollout=$rdp*$rtp*$pcp_size"
     echo "[DeepSeek V4.1] prompts=$prompts steps=$steps log=$log"
     if [[ $mode == reward_fixture ]]; then
         echo "[DeepSeek V4.1] TEST ONLY: synthetic rewards [0, 1, 2, 3] per prompt, independent of answer correctness"

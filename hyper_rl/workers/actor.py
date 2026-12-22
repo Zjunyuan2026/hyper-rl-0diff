@@ -372,7 +372,9 @@ class Actor(torch.nn.Module):  # pylint: disable=abstract-method
             if global_sequences is None or global_sequences <= 0 or global_sequences > global_tokens:
                 raise ValueError("Sequence loss requires 0 < global_sequences <= global_tokens")
             normalizer = global_sequences
-        with self._router_scope(experience, start, end):
+        aux_scope = getattr(self.actor_model, "rl_aux_loss_scope", None)
+        auxiliary = aux_scope(experience.attention_mask[start:end]) if aux_scope is not None else nullcontext()
+        with self._router_scope(experience, start, end), auxiliary:
             current_log_probs = self._experience_log_probs(experience, start, end, cp_local=True)
             anchor_log_probs = experience.old_log_probs
             if self.distillation is not None and self.distillation.enabled:

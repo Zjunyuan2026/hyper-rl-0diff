@@ -12,15 +12,42 @@ Run from the repository root. With the project test dependencies installed, the 
 packed sequences, reload and diagnostics without an NPU, checkpoints or data.
 
 ```bash
-python -m pytest -q tests/ut/trainer/test_deepseek_v41_parallel.py \
+python -m pytest -q tests/ut/trainer/test_deepseek_v41_parallel.py tests/ut/trainer/test_deepseek_v41_cp.py \
   tests/ut/rollout/test_rollout_topology.py tests/ut/utils/test_monitoring_metrics.py
 ```
 
 For A3, use Python 3.12, CANN 9.2.1, vLLM and vLLM-Ascend 0.30.0, the pinned Hyper-Parallel wheel and training dependencies.
 Choose the block matching your devices. Replace the absolute paths with a matching pair of HF and vLLM checkpoints
 including tokenizers, a GSM8K parquet file and a fresh writable log directory supporting symlinks.
-Arguments are **trainer DP, trainer TP, rollout DP, rollout TP**. Both DP × TP products equal the visible device count.
+Arguments are **trainer DP, trainer TP, rollout DP, rollout TP**. Trainer DP × TP × CP and rollout DP × TP × PCP must each equal the visible device count.
 The two roles take turns on the same devices. EP shares the trainer devices.
+
+### Training CP on eight devices
+
+Use the model, data, log and device variables from the 4L4E example below. Trainer CP supports
+1 (default), 2 and 4 with one right-padded document per micro-batch. Keep rollout at DP8/TP1.
+Run two steps per mesh with real sampling and fixed rewards.
+
+```bash
+(for cp in 1 2 4; do CP=$cp PCP=1 EP=1 PREFLIGHT_ONLY=0 GLOBAL_PROMPTS=8 STEPS=2 MODE=reward_fixture bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh "$((8/cp))" 1 8 1 || exit $?; done)
+```
+
+Check gradient norms, optimizer steps, acknowledged weight buckets and rollout log-probability differences.
+Independent samples only test functionality. Use `MODE=train` for real GSM8K rewards.
+
+### Rollout PCP on eight devices
+
+Use the same environment and keep training at DP8/TP1/CP1. Run rollout DP8/PCP1, DP4/PCP2 and DP2/PCP4 at TP1.
+`PCP` sets `rollout.vllm.context_parallel_size` and defaults to 1. Larger values use native vLLM-Ascend prefill
+context parallelism with the V2 model runner and DCP1. The image must support DeepSeek V4.1 PCP and shared Engram storage.
+With PCP enabled, HyperRL sets `VLLM_MOE_SKIP_PADDING=0` only in the rollout server. This computes extra padded rows
+to avoid applying a local mask to router logits gathered across DP and PCP in vLLM-Ascend 0.30.
+
+```bash
+(for pcp in 1 2 4; do CP=1 PCP=$pcp EP=1 PREFLIGHT_ONLY=0 GLOBAL_PROMPTS=8 STEPS=2 MODE=reward_fixture bash examples/gsm8k/scripts/run_deepseek_v41_parallel.sh 8 1 "$((8/pcp))" 1 || exit $?; done)
+```
+
+### DP and TP regression runs
 
 Each block runs preflight, unchanged-policy reload, three synthetic-reward steps and three GSM8K steps in sequence.
 Preflight checks files and configuration only. A failed command stops the sequence.

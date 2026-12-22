@@ -133,6 +133,12 @@ class TestDeepSeekV41Parallel(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "8 rollout shards"):
             validate_deepseek_v41_parallel(self.config, str(self.root))
         self.assertFalse(engram_config({"data_parallel_size": 1})["dp_shared_memory"])
+        self.vllm.update(data_parallel_size=1, context_parallel_size=2)
+        with self.assertRaisesRegex(ValueError, "dp_shared_memory=true"):
+            validate_deepseek_v41_parallel(self.config, str(self.root))
+        del self.vllm["engram_config"]
+        self.assertTrue(engram_config(self.vllm)["dp_shared_memory"])
+        validate_deepseek_v41_parallel(self.config, str(self.root))
 
     def test_native_launch_uses_checkpoint_dimensions(self):
         """Derive the native launch plan from a non-default checkpoint."""
@@ -157,6 +163,29 @@ class TestDeepSeekV41Parallel(unittest.TestCase):
         self.assertEqual(resolved["train"]["accelerator"]["ep"], 2)
         self.assertEqual(resolved["train"]["accelerator"]["edp_shard"], 4)
         self.assertNotIn("lm_head", [rule["match"] for rule in resolved["train"]["plan_overrides"]])
+
+    def test_training_cp_launch(self):
+        """Count CP in the world but keep request ownership and prompts on logical DP."""
+        self.config["model"]["weights_path"] = str(self.root)
+        self.config["data"]["train_path"] = str(self.root / "train.parquet")
+        for name in ("train.parquet", "tokenizer.json", "model.safetensors"):
+            (self.root / name).touch()
+        self.mesh.update(dp_shard=4, tp=1, cp=2)
+        self.config["train"]["prompt_batch_size"] = 2
+        module = "examples.gsm8k.scripts.deepseek_v41_runtime"
+        with (
+            patch.dict(os.environ, {"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"}, clear=True),
+            patch(module + "._plugin_metadata"),
+            patch(module + "._prepare_models"),
+        ):
+            prepare(self.root, self.config)
+        resolved = load_config(str(self.root / "launch.yaml"), [])
+        self.assertEqual(resolved["train"]["accelerator"]["cp"], 2)
+        self.assertEqual(resolved["train"]["response_mini_batch_size"], 8)
+        self.assertEqual(resolved["rollout"]["vllm"]["data_parallel_size"], 8)
+        self.mesh.update(cp=3)
+        with self.assertRaisesRegex(ValueError, "CP=1, 2 or 4"):
+            validate_deepseek_v41_parallel(self.config, str(self.root))
 
     def test_topology_and_router_constraints(self):
         """Reject inconsistent mesh sizes and routing parameters."""

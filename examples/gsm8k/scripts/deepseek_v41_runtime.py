@@ -102,7 +102,7 @@ def _configure_training(cfg: dict, hf: Path, text: dict) -> None:
     train = cfg["train"]
     train["response_mini_batch_size"] = train["prompt_batch_size"] * cfg["rollout"]["num_return_sequences"]
     mesh = train["accelerator"]
-    world = mesh["dp_shard"] * mesh["tp"]
+    world = mesh["dp_shard"] * mesh["tp"] * mesh.get("cp", 1)
     experts = text["n_routed_experts"]
     default_ep = math.gcd(world, experts) if mesh["tp"] > 1 else 1
     ep = int(os.environ.get("EP") or default_ep)

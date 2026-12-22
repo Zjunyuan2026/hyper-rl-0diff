@@ -164,13 +164,15 @@ def _validate_precision(train: Mapping, vllm: Mapping) -> None:
 
 def _validate_native_config(config: Mapping[str, Any]) -> None:
     """Require explicit consistency configuration before selecting unified CP or worker paths."""
-    if _mapping(_mapping(config, "train"), "accelerator").get("cp", 1) != 1:
+    # DeepSeek V4.1 selects HP training CP and native vLLM PCP independently.
+    is_v41 = _mapping(config, "model").get("registry_name") == "deepseek_v41"
+    if _mapping(_mapping(config, "train"), "accelerator").get("cp", 1) != 1 and not is_v41:
         raise ValueError(
             "Hyper-RL invalid topology: cp=1 is required without explicit unified batch-invariant execution"
         )
     vllm = _mapping(_mapping(config, "rollout"), "vllm")
-    if vllm.get("context_parallel_size", 1) != 1:
-        raise ValueError("Inference PCP requires explicit unified batch-invariant execution")
+    if vllm.get("context_parallel_size", 1) != 1 and not is_v41:
+        raise ValueError("Inference PCP requires DeepSeek-V4.1 or explicit unified batch-invariant execution")
     if vllm.get("model_implementation") == "unified" or "unified_execution" in vllm:
         raise ValueError("Unified model selection requires an explicit consistency configuration")
 
