@@ -14,28 +14,28 @@
 /hyper_rl/algorithm/ @Eternity666 @Zjunyuan2026
 /hyper_rl/async_runtime/ @Milesld @Zjunyuan2026 @boxiao03
 /hyper_rl/config/   @boxiao03 @Zjunyuan2026 @huangziling996
-/hyper_rl/data/   @boxiao03 @Zjunyuan2026
+/hyper_rl/data/   @boxiao03 @Zjunyuan2026 @hustqj
 /hyper_rl/distillation/ @liuxz0801 @Zjunyuan2026
 /hyper_rl/reward_model/ @Eternity666 @huangziling996
 /hyper_rl/rollout/ @Milesld @Zjunyuan2026 @boxiao03 @Alan-zr
 /hyper_rl/tool_protocol/ @Milesld @Zjunyuan2026 @boxiao03
 /hyper_rl/trainer/ @Milesld @Zjunyuan2026 @Alan-zr
 /hyper_rl/unified_execution/ @yangzhenzhang02 @Zjunyuan2026
-/hyper_rl/utils/ @Milesld @boxiao03 @huangziling996
+/hyper_rl/utils/ @Milesld @boxiao03 @huangziling996 @hustqj
 /hyper_rl/weight_sync/ @Milesld @boxiao03 @huangziling996
 /hyper_rl/workers/ @Milesld @Zjunyuan2026 @fuhualee
 
 
 
 # The maintainers of examples/
-/examples/code/ @Milesld @Zjunyuan2026
+/examples/code/ @Milesld @Zjunyuan2026 @hustqj
 /examples/colocate_async/ @Eternity666 @Zjunyuan2026
-/examples/consistency/ @Milesld @Zjunyuan2026
+/examples/consistency/ @Milesld @Zjunyuan2026 @hustqj
 /examples/distillation/  @Milesld @boxiao03 @Zjunyuan2026
-/examples/fully_async/  @Milesld @boxiao03
-/examples/gsm8k/ @Milesld @Zjunyuan2026 @boxiao03
-/examples/search_r1/ @Milesld @fuhualee
-/examples/swe_smith/ @Milesld @Zjunyuan2026
+/examples/fully_async/  @Milesld @boxiao03 @hustqj
+/examples/gsm8k/ @Milesld @Zjunyuan2026 @boxiao03 @hustqj
+/examples/search_r1/ @Milesld @fuhualee @hustqj
+/examples/swe_smith/ @Milesld @Zjunyuan2026 @hustqj
 
 
 # The maintainers of docker/
@@ -51,10 +51,10 @@
 
 # The maintainers of tests.
 /tests/ @Zjunyuan2026 
-/tests/common/ @Zjunyuan2026
-/tests/ut/  @boxiao03 @Milesld
-/tests/st/  @boxiao03 @Milesld
-/tests/support/  @fuhualee 
+/tests/common/ @Zjunyuan2026 
+/tests/ut/  @boxiao03 @Milesld @hustqj
+/tests/st/  @boxiao03 @Milesld @hustqj
+/tests/support/  @fuhualee @hustqj
 
 
 # The maintainers of other code directories.
