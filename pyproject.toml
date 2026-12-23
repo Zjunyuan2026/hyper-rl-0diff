@@ -98,7 +98,9 @@ override-dependencies = [
 ]
 
 [tool.uv.sources]
-hyper-parallel = { url = "https://repo.mindspore.cn/mindspore/hyper-parallel/version/202611/20261130/master_20261130090956_ee318b14c3a45e22ca194e9c72004e11a6d687ed_newest/unified/aarch64/hyper_parallel-1.2.0.dev0-cp312-cp312-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64' and python_version == '3.12'" }
+hyper-parallel = { path = ".artifacts/hyper_parallel-1.2.0+g5d16466e-cp312-cp312-linux_aarch64.whl" }
+antlr4-python3-runtime = { path = ".artifacts/antlr4_python3_runtime-4.9.3-py3-none-any.whl" }
+omegaconf = { path = ".artifacts/omegaconf-2.3.1-py3-none-any.whl" }
 torch = { index = "pytorch-cpu" }
 torchvision = { index = "pytorch-cpu" }
 torchaudio = { index = "pytorch-cpu" }

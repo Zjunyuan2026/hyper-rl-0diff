@@ -68,34 +68,34 @@ RL 提供显式配方，不维护第二套 decoder forward 或分片算法。
 
 Qwen3-MoE 使用 HP 的 RMSNorm、GQA 和 GroupedExperts。GQA 工厂先完成模型特定的 QKV 权重转换，再根据 CP 拓扑构造 HP 的本地或 CP GQA，并将其 `o_proj` 换成 `PikLinear`。Dense Qwen3 的 MLP `down_proj` 使用同一个 Linear 工厂。工厂保留原 Parameter，在构造时从当前角色的 TP mesh 准备 PIK；随后 HP 切分权重。两个投影都直接调用 `PikLinear.forward`。[GQA 构造](../hyper_rl/unified_execution/modules/grouped_query_attention.py) · [PIK 行投影](../hyper_rl/unified_execution/modules/row_parallel_linear.py) · [Dense 配方](../examples/consistency/configs/qwen3_4b_rl.yaml)
 
-GQA 工厂将本层的并行声明交给 Qwen3 planner。它沿用 HP 的头切分和输入布局，将输出声明为 PIK 已生成的目标布局，避免再规约一次。CP mesh 由 HP 的原生绑定流程交给 CP GQA。训练端另外安装 V4 核心计算接口，专家合并沿用 HP GroupedExperts 的原生实现。[planner 接入](../hyper_rl/workers/adapters/qwen3.py) · [训练 GQA](../hyper_rl/unified_execution/training/grouped_query_attention.py) · [专家合并](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/modules/moe/grouped_experts/grouped_experts.py)
+GQA 工厂将本层的并行声明交给 Qwen3 planner。它沿用 HP 的头切分和输入布局，将输出声明为 PIK 已生成的目标布局，避免再规约一次。CP mesh 由 HP 的原生绑定流程交给 CP GQA。训练端另外安装 V4 核心计算接口，专家合并沿用 HP GroupedExperts 的原生实现。[planner 接入](../hyper_rl/workers/adapters/qwen3.py) · [训练 GQA](../hyper_rl/unified_execution/training/grouped_query_attention.py) · [专家合并](https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/components/modules/moe/grouped_experts/grouped_experts.py)
 
-推理端的注册与建模是两个阶段：
+推理端先注册架构，随后在 worker 内建模。
 
-1. [vllm_plugin.py](../hyper_rl/rollout/vllm_plugin.py) 注册
-   [entrypoints.py](../hyper_rl/unified_execution/vllm/entrypoints.py) 中支持编译的模型入口。
-2. [qwen3.py](../hyper_rl/unified_execution/vllm/qwen3.py) 先建立并行上下文，再调用
+1. [vllm_plugin.py](../hyper_rl/rollout/vllm_plugin.py) 注册架构名。
+   [插件入口](../hyper_rl/unified_execution/vllm/entrypoints.py)按模型声明加载[支持编译的模型类](../hyper_rl/unified_execution/models/qwen3/entrypoints.py)。
+2. [Qwen3 rollout](../hyper_rl/unified_execution/models/qwen3/rollout.py) 先建立并行上下文，再调用
    [build_inference_model()](../hyper_rl/unified_execution/vllm/model_builder.py) 构建独立的 HP 模型。
    它使用同一完整配方，按 worker 的 TP/SP/EP 拓扑应用布局；随后校验模型结构并安装缓存桥接。
 
-worker 构造 HP 模型并核验 Actor 的结构指纹后，`optimize_rollout_projections()` 在实际的行投影上绑定推理 PIK，在支持的 GQA 上绑定融合的 `project_qkv`。HP 的 GQA forward 继续调用自己的输入准备、Attention 和输出投影；`install_paged_attention()` 只接入分页核心。实际 forward 将调度行放入带 batch 轴的 HP decoder，传入逻辑位置并关闭 HF 自身的 cache。输出裁回原始调度行数，vLLM 选定需要评分的行后，`compute_logits()` 才调用 HP 的 LM head。缓存读写由接入的分页 Attention 负责。[worker 构建、forward 与 compute_logits](../hyper_rl/unified_execution/vllm/qwen3.py) · [分页桥接](../hyper_rl/unified_execution/vllm/attention/paged_attention.py)
+worker 构造 HP 模型并核验 Actor 的结构指纹后，`optimize_rollout_projections()` 在实际的行投影上绑定推理 PIK，在支持的 GQA 上绑定融合的 `project_qkv`。HP 的 GQA forward 继续调用自己的输入准备、Attention 和输出投影；`install_paged_attention()` 只接入分页核心。实际 forward 将调度行放入带 batch 轴的 HP decoder，传入逻辑位置并关闭 HF 自身的 cache。输出裁回原始调度行数，vLLM 选定需要评分的行后，`compute_logits()` 才调用 HP 的 LM head。缓存读写由接入的分页 Attention 负责。[worker 构建、forward 与 compute_logits](../hyper_rl/unified_execution/models/qwen3/rollout.py) · [分页桥接](../hyper_rl/unified_execution/vllm/attention/paged_attention.py)
 
 ## Batch 与 TP/SP 的数值规则
 
 ### Level 3 与 Attention 补丁
 
-[公共 Level 3 实现](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/parallelism_invariant/utils/batch_invariant.py) 在训练进程和每个推理 worker 中分别安装、核验数值策略。
+[公共 Level 3 实现](https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/components/parallelism_invariant/utils/batch_invariant.py) 在训练进程和每个推理 worker 中分别安装、核验数值策略。
 [RL 适配层](../hyper_rl/unified_execution/batch_invariant.py) 在初始化和核验时检查 vLLM 的全局补丁冲突。
 默认关闭 `fill_uninitialized_memory`，但保留各算子的有效性掩码；两者含义不同。
 不额外叠加 vLLM-Ascend 的全局 batch-invariant 补丁。
 
-Attention 使用 [V4 适配](../hyper_rl/unified_execution/modules/flash_attention_v4.py) 和
+Attention 使用 [V4 适配](../hyper_rl/unified_execution/ops/attention/flash_attention_v4.py) 和
 [canonical rowsum 补丁](../docker/patches/flash-attn-npu-v4-canonical-rowsum.patch)，
 使完整 KV tile 与尾块遵循同一 softmax 规约规则。只开 Level 3 不能代替这个补丁。
 
 ### PIK 固定全局规约树
 
-[公共 PIK 算子](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/parallelism_invariant/row_parallel_linear) 将矩阵乘法的全局 K 维划成固定数量的 leaf。
+[公共 PIK 算子](https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/components/parallelism_invariant/row_parallel_linear) 将矩阵乘法的全局 K 维划成固定数量的 leaf。
 改变 TP 只改变 leaf 的归属，不改变 leaf 内的计算和全局二叉树。
 
 配方默认使用 `num_leaves: auto`：配置解析时取 `G=max(训练 TP, 推理 TP)`，
@@ -115,13 +115,13 @@ Attention 使用 [V4 适配](../hyper_rl/unified_execution/modules/flash_attenti
     → 转为 BF16；SP 时返回本 rank 的序列行
 ```
 
-以 G4 为例，TP1 在一张卡上计算四个叶子；TP2 让 rank 0 持有 L0、L1，rank 1 持有 L2、L3。两者最终都计算 `(L0 + L1) + (L2 + L3)`。中途若把各 rank 的 FP32 子树根先转回 BF16，就会在 TP2 中额外引入一次舍入。公共实现分别处理本地叶子乘法、子树搬运和最终输出转换。[本地 GEMM](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/parallelism_invariant/row_parallel_linear/gemm.py) · [子树通信](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/parallelism_invariant/row_parallel_linear/collectives.py) · [输出与反向](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/parallelism_invariant/row_parallel_linear/linear.py)
+以 G4 为例，TP1 在一张卡上计算四个叶子；TP2 让 rank 0 持有 L0、L1，rank 1 持有 L2、L3。两者最终都计算 `(L0 + L1) + (L2 + L3)`。中途若把各 rank 的 FP32 子树根先转回 BF16，就会在 TP2 中额外引入一次舍入。公共实现分别处理本地叶子乘法、子树搬运和最终输出转换。[本地 GEMM](https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/components/parallelism_invariant/row_parallel_linear/gemm.py) · [子树通信](https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/components/parallelism_invariant/row_parallel_linear/collectives.py) · [输出与反向](https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/components/parallelism_invariant/row_parallel_linear/linear.py)
 
 普通 AllReduce 的树可能随 TP 改变，因此 PIK 自己拥有最终规约；HP 的输出边界声明为
 已经完成规约的 Replicate，或 SP 的 Shard(1)，避免重复求和。
 非 SP 训练反向仍保留 HP 的下游梯度 SUM 语义。
 
-统一 rollout 在 HP 替换产生的 `PikLinear` 上按组件选择优化，在 `G=TP=2`、strided 叶布局、默认 all-gather 配方下可使用两叶特例。稠密 4B 的这条路径覆盖 Attention 的 `o_proj` 和 MLP 的 `down_proj`。每个 rank 用本地 BF16 Linear 产生一个 BF16 叶值，全局树仅有一个加法节点，其最终 BF16 舍入可由这两个叶值的 BF16 SUM 实现。bias 加在规约后，SP 按原序列轴取回本地行。其他树形仍用显式固定树。训练和 Actor 重算保留原有梯度路径。[公共 PIK 推理入口](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/parallelism_invariant/row_parallel_linear/linear.py)
+统一 rollout 在 HP 替换产生的 `PikLinear` 上按组件选择优化，在 `G=TP=2`、strided 叶布局、默认 all-gather 配方下可使用两叶特例。稠密 4B 的这条路径覆盖 Attention 的 `o_proj` 和 MLP 的 `down_proj`。每个 rank 用本地 BF16 Linear 产生一个 BF16 叶值，全局树仅有一个加法节点，其最终 BF16 舍入可由这两个叶值的 BF16 SUM 实现。bias 加在规约后，SP 按原序列轴取回本地行。其他树形仍用显式固定树。训练和 Actor 重算保留原有梯度路径。[公共 PIK 推理入口](https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/components/parallelism_invariant/row_parallel_linear/linear.py)
 Dense 模型覆盖 `o_proj` 和 MLP `down_proj`；当前 MoE 配方仅对 `o_proj` 使用 PIK，专家内部没有 ETP/PIK。
 
 ## 训练 Attention 与 CP
@@ -144,7 +144,7 @@ Dense 模型覆盖 `o_proj` 和 MLP `down_proj`；当前 MoE 配方仅对 `o_pro
 ### CP 的前缀算法
 
 组合后的 GQA 沿用 HP 的参数和输入分片，并将计算输出声明为 PIK 已完成规约的布局。HP planner 根据模块声明为 CP 成员绑定已有 mesh。
-[HP CP GQA](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/modules/attention/grouped_query_attention/cp_grouped_query_attention.py) 负责可微 K/V 交换、物理文档前缀和输出恢复。V4 接口根据同一组文档边界剔除 padding。
+[HP CP GQA](https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/components/modules/attention/grouped_query_attention/cp_grouped_query_attention.py) 负责可微 K/V 交换、物理文档前缀和输出恢复。V4 接口根据同一组文档边界剔除 padding。
 对一个文档内本地查询区间 `[a,b)`，调用的是：
 
 ```text
@@ -176,7 +176,7 @@ Actor 的训练 loss 留在 CP 本地；仅对 detached 的 old/reference log-pr
 `[1,N,L,D]` Q/K/V 转成原生调度行 `[T,N*D]`，剔除 HP SP 对齐行；随后恢复 `[1,L,Nq,D]` 输出。
 原生调度产生的请求、图 bucket 和 PCP padding 仍由 vLLM 元数据解释。
 
-统一 rollout 按 HP `GroupedQueryAttentionModule` 的布局和 Q/K 归一化实现选择快路径。对于已覆盖的完整半旋转布局，128 维 BF16 Q/K head 使用融合的 RMSNorm 和半旋转 RoPE。算子直接读取 HP 的交错 QKV、本地归一化参数及当前 token 的 cos/sin。先按 head 计算 FP32 均方与 epsilon，保留训练参考的设备 `torch.rsqrt`，再融合归一化、权重乘法及旋转，保留中间 BF16 舍入点。HP 完成 TP/SP 切分后，worker 将该实现绑定到本地 GQA 的 `project_qkv`，在线发布后继续读取同一参数地址。其他 Attention 布局沿用共享实现。[Q/K 内核](../hyper_rl/unified_execution/vllm/attention/qk_norm_rope.py) · [推理绑定](../hyper_rl/unified_execution/vllm/attention/grouped_query_attention.py)
+统一 rollout 按 HP `GroupedQueryAttentionModule` 的布局和 Q/K 归一化实现选择快路径。对于已覆盖的完整半旋转布局，128 维 BF16 Q/K head 使用融合的 RMSNorm 和半旋转 RoPE。算子直接读取 HP 的交错 QKV、本地归一化参数及当前 token 的 cos/sin。先按 head 计算 FP32 均方与 epsilon，保留训练参考的设备 `torch.rsqrt`，再融合归一化、权重乘法及旋转，保留中间 BF16 舍入点。HP 完成 TP/SP 切分后，worker 将该实现绑定到本地 GQA 的 `project_qkv`，在线发布后继续读取同一参数地址。其他 Attention 布局沿用共享实现。[Q/K 内核](../hyper_rl/unified_execution/ops/attention/qk_norm_rope.py) · [推理绑定](../hyper_rl/unified_execution/vllm/attention/grouped_query_attention.py)
 
 [attention/backend_v4.py](../hyper_rl/unified_execution/vllm/attention/backend_v4.py) 保留原生 KV 写入，
 把缓存、block table、query 起点和每请求 KV 长度交给共享 V4：
@@ -226,7 +226,7 @@ PCP-only 不保证 KV cache 显存按 PCP 倍数下降；收益取决于 prefill
 
 每条 `(source rank, token, top-k slot)` 路由恰好计算一次；不丢弃拥塞专家的 token。
 训练专家使用 HP 模块族的 `[E,2I,H]` 和 `[E,H,I]` 参数，执行 SwiGLU 和 grouped GEMM。发布时按专家和投影切成 HF 逻辑权重，接收端按自身物理布局写入。
-专家输出回到源 token 后，两端使用 [HP 原生 unpermute](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/functional/moe_token_unpermute.py) 按 router 的原始权重合并。
+专家输出回到源 token 后，两端使用 [HP 原生 unpermute](https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/components/ops/impl/moe_token_unpermute.py) 按 router 的原始权重合并。
 训练传入专家排列的逆索引；推理 EP>1 已在通信前还原槽位，传入顺序索引。源端收齐各槽位后才进行加权求和。
 
 ### 绑定和执行边界
@@ -235,7 +235,7 @@ PCP-only 不保证 KV cache 显存按 PCP 倍数下降；收益取决于 prefill
 
 | 角色 | 专家子模块的执行路径 |
 | --- | --- |
-| 训练 EP1/EP>1 | HP GroupedExperts 的五阶段 forward，源端调用 [GroupedExpertsModule.unpermute](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/modules/moe/grouped_experts/grouped_experts.py) |
+| 训练 EP1/EP>1 | HP GroupedExperts 的五阶段 forward，源端调用 [GroupedExpertsModule.unpermute](https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/components/modules/moe/grouped_experts/grouped_experts.py) |
 | 推理 EP1 | 直接复用上述 HP 本地专家模块和原生 unpermute，可捕获固定 token 档位 |
 | 推理 EP>1 | 构造 [RolloutEPGroupedExperts](../hyper_rl/unified_execution/vllm/moe/grouped_experts.py)，使用 vLLM-Ascend 本地路由和专家 FFN，未加权槽位回到源 rank 后合并 |
 
@@ -266,7 +266,7 @@ PCP1 时退化为 DP×TP。推理把 PCP 折入 HP 的非 TP 构建轴，但 HP 
 
 ### 训练端的动态 AllToAll
 
-模型 router 调用 [HP GroupedExperts](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/modules/moe/grouped_experts/grouped_experts.py)。
+模型 router 调用 [HP GroupedExperts](https://github.com/mindspore-ai/hyper-parallel/blob/5d16466eec961198cdde9de3bf1aff6b8613dcb3/hyper_parallel/components/modules/moe/grouped_experts/grouped_experts.py)。
 EP 成员将槽位发送给专家所在 rank，完成本地 grouped GEMM 后将结果送回源端；
 EP1 执行相同的专家数学。Actor 与 Reference 在 `unpermute` 使用本次 permute 返回的索引，
 将未加权的专家输出和 router 权重交给同一个 NPU 算子，恢复槽位并返回 `[T,H]`。空源 rank 经过 [RL 空输入适配](../hyper_rl/unified_execution/training/grouped_experts.py)，保留专家输出 dtype 以及到 router 的梯度连接。
@@ -274,14 +274,14 @@ EP1 执行相同的专家数学。Actor 与 Reference 在 `unpermute` 使用本�
 
 ### 推理端的专家计算与图回放
 
-EP>1 时每个 worker 创建一个模型级的 [AscendFusedExpertsBackend](../hyper_rl/unified_execution/vllm/moe/fused_experts.py)。每层的 `RolloutEPGroupedExperts.forward()` 调用同文件的 [rollout_experts 图算子](../hyper_rl/unified_execution/vllm/moe/grouped_experts.py)。该算子依次调用共享后端的 `token_dispatch()` 收集并排列专家输入、`compute_experts()` 执行 vLLM-Ascend 原生专家 MLP、`token_combine()` 归还未加权槽位，最后调用 `moe_token_unpermute()` 加权求和。每层沿用自己的 router 和 HP 分片。初始化、在线发布和下一次 forward 均使用同一组参数地址。
+EP>1 时每个 worker 创建一个模型级的 [AllGather](../hyper_rl/unified_execution/vllm/moe/all_gather.py)。每层的 `RolloutEPGroupedExperts.forward()` 调用同文件的 [rollout_experts 图算子](../hyper_rl/unified_execution/vllm/moe/grouped_experts.py)。该算子把本层的当前权重和路由结果传给 [run_experts](../hyper_rl/unified_execution/ops/moe/routing.py)。AllGather 后端依次调用 `token_dispatch()` 收集并排列专家输入、`compute_experts()` 执行 vLLM-Ascend 原生专家 MLP、`token_combine()` 归还未加权槽位，最后调用 `moe_token_unpermute()` 加权求和。每层沿用自己的 router 和 HP 分片。初始化、在线发布和下一次 forward 均使用同一组参数地址。
 
 1. **确定行归属。** 在一个 HP EP 组内，同一 TP 平面且 SP 关闭的 lane 共享 token 行。每个 lane 只与其他平面的对应 lane 交换不同的源行。SP 开启时每个 lane 都是独立来源。EP 子组独立处理自己的 token 和全局编号的专家。
 2. **收集输入。** 多来源组对齐实际调度行数，将 BF16 隐状态和 int32 专家 ID 的原始位装入一条 AllGather 消息。ID 不会因低精度舍入改变。padding 使用超出真实专家范围的哨兵。整个 EP 组都拥有同一份行时省略这次交换。router 权重留在源 rank。
 3. **执行本地专家。** 调用 vLLM-Ascend 的 `DeviceOperator.npu_moe_init_routing`，显式传入当前 HP 分片的专家区间。将路由计数和本地权重的连续 `[E,I,O]` 视图交给 `apply_moe_mlp`。这里复用原生路由和专家计算内核，worker 仍负责 HP 与 vLLM 的并行布局适配。
-4. **归还并合并。** [槽位还原内核](../hyper_rl/unified_execution/vllm/moe/restore_slots.py) 在一次访存中判断专家所有权、按逆排列读出真实贡献、为非 owner 填零。每个 rank 拥有不同源行时，EP reduce-scatter 将槽位送回各自的源 rank。组内有 TP 副本时，EP all-reduce 拼齐槽位，各 rank 取回自己的源行。不同 DP 副本按公共物理行数通信，再裁回各自的实际行数。每个槽位恰有一个 owner，其余 rank 填零；通信将 BF16 视作等宽 int16，对唯一有效贡献和其他 rank 的零求和，保留负零等位模式。
+4. **归还并合并。** [槽位还原内核](../hyper_rl/unified_execution/ops/moe/restore_slots.py) 在一次访存中判断专家所有权、按逆排列读出真实贡献、为非 owner 填零。每个 rank 拥有不同源行时，EP reduce-scatter 将槽位送回各自的源 rank。组内有 TP 副本时，EP all-reduce 拼齐槽位，各 rank 取回自己的源行。不同 DP 副本按公共物理行数通信，再裁回各自的实际行数。每个槽位恰有一个 owner，其余 rank 填零；通信将 BF16 视作等宽 int16，对唯一有效贡献和其他 rank 的零求和，保留负零等位模式。
 
-源行尺寸由 `_gather_source_rows()` 取得。在需要对齐不同来源时，多 DP 使用调度元数据中的最大行数；单副本可使用图描述符的物理 token 数，再换算为每个 SP rank 的行数。padding 使用 ID E（真实专家编号为 0 至 E−1）。路由算子只接收本 rank 的 `active_expert_range`，`apply_moe_mlp()` 按返回的专家计数计算有效行。这样每个 rank 可按相同形状参与通信，同时每块本地专家权重只作用于路由到它的 token。[源行、专家计算和返回分支](../hyper_rl/unified_execution/vllm/moe/fused_experts.py)
+源行尺寸由 `_gather_source_rows()` 取得。在需要对齐不同来源时，多 DP 使用调度元数据中的最大行数；单副本可使用图描述符的物理 token 数，再换算为每个 SP rank 的行数。padding 使用 ID E（真实专家编号为 0 至 E−1）。路由算子只接收本 rank 的 `active_expert_range`，`apply_moe_mlp()` 按返回的专家计数计算有效行。这样每个 rank 可按相同形状参与通信，同时每块本地专家权重只作用于路由到它的 token。[源行、专家计算和返回分支](../hyper_rl/unified_execution/vllm/moe/all_gather.py)
 
 例如 TP2、PCP2、EP4 且关闭 SP 时，rank 0 与 1 共享一组 token，2 与 3 共享另一组。0 与 2、1 与 3 分别交换源行。四个 rank 用一次 EP all-reduce 拼齐未加权槽位，0 与 1 取第一份源行，2 与 3 取第二份。开启 SP 后，四个 rank 各自代表一个来源，reduce-scatter 直接把所需的行送回各自的 rank。
 

@@ -1,0 +1,48 @@
+--- a/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_kernel.h
++++ b/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_kernel.h
+@@ -873,6 +873,22 @@
+         gS1LoopEnd = (bN2LoopIdx == constInfo.bN2End - 1 && constInfo.gS1End != 0) ? constInfo.gS1End : gS1SplitNum;
+         // 当处于最后一个BN2且当前S1为0时，需要进入循环计算preload导致的未完成的部分
+         gS1LoopEnd = isS1S2ZeroAndLastBatch ? gS1LoopEnd + 1 : gS1LoopEnd;
++        // The AICPU owns ranges of local tile IDs. Map IDs to absolute tiles and
++        // let the last owner finish the optional extra tail. No extra query rows.
++        uint32_t shift = 0;
++        uint32_t width = constInfo.mBaseSize / constInfo.gSize;
++        if constexpr (TEMPLATE_MODE == SWA_TEMPLATE && !FLASH_DECODE && LAYOUT_T == SMLA_LAYOUT::TND &&
++                      KV_LAYOUT_T == SMLA_LAYOUT::PA_BBND) {
++            if (!constInfo.hasOriSparseIndices && constInfo.oriWinLeft == 127 && constInfo.oriWinRight == 0 &&
++                constInfo.kvHeadNum == 1 && tempLoopInfo.actS1Size > 0 &&
++                tempLoopInfo.actOriS2Size > tempLoopInfo.actS1Size && width > 1) {
++                shift = (tempLoopInfo.actOriS2Size - tempLoopInfo.actS1Size) % width;
++                if (gS1LoopEnd == gS1SplitNum && constInfo.gS1Start < gS1LoopEnd &&
++                    tempLoopInfo.actS1Size + shift > gS1SplitNum * width) {
++                    ++gS1LoopEnd;
++                }
++            }
++        }
+         for (uint32_t gS1LoopIdx = constInfo.gS1Start; gS1LoopIdx < gS1LoopEnd; gS1LoopIdx++) {
+             tempLoopInfo.actOriS2Size = GetActualSeqLenKV(tempLoopInfo.bIdx);
+             if constexpr (TEMPLATE_MODE == HCA_TEMPLATE) {
+@@ -885,6 +901,11 @@
+             tempLoopInfo.s1EndIdx =
+                 Min((tempLoopInfo.s1StartIdx + constInfo.mBaseSize / constInfo.gSize - 1), tempLoopInfo.actS1Size - 1);
+             // 此处均为闭区间
++            if (shift != 0) {
++                tempLoopInfo.s1StartIdx = gS1LoopIdx == 0 ? 0 : gS1LoopIdx * width - shift;
++                tempLoopInfo.s1EndIdx = Min((gS1LoopIdx + 1) * width - shift - 1, tempLoopInfo.actS1Size - 1);
++                tempLoopInfo.gS1Idx = tempLoopInfo.s1StartIdx * constInfo.gSize;
++            }
+             // oriMaskMode 0 (DSpark): effective ori S2 from sparse topk_length, not band window.
+             if (constInfo.hasOriSparseIndices) {
+                 uint32_t sparseOriS2Size = GetOriSparseActualSeqLen();
+@@ -898,6 +919,10 @@
+                 tempLoopInfo.oriMaskLeft = Max(tempLoopInfo.actOriS2Size - tempLoopInfo.actS1Size +
+                                                    static_cast<int32_t>(tempLoopInfo.s1StartIdx) - constInfo.oriWinLeft,
+                                                0);
++                // Mask out the columns preceding the first real query's window.
++                if (gS1LoopIdx == 0 && shift != 0) {
++                    tempLoopInfo.oriMaskLeft = Max(0, tempLoopInfo.oriMaskLeft - static_cast<int32_t>(shift));
++                }
+             }
+             if constexpr (TEMPLATE_MODE == HCA_TEMPLATE) {
+                 int32_t cmpMaskS2Size =

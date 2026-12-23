@@ -1,0 +1,11 @@
+--- a/mc2/mega_moe/op_kernel/arch22/mega_moe_a2.h
++++ b/mc2/mega_moe/op_kernel/arch22/mega_moe_a2.h
+@@ -203,7 +203,7 @@
+ {
+     using ArchTag = Arch::AtlasA2;
+     constexpr bool enableUnitFlag = false;
+-    constexpr bool enableShuffleK = true;
++    constexpr bool enableShuffleK = !std::is_same_v<BType_, bfloat16_t>;
+     constexpr bool isW4A8 = std::is_same_v<BType_, AscendC::int4b_t>;
+     constexpr bool isInt8 = std::is_same_v<BType_, int8_t>;
+ 

@@ -26,7 +26,7 @@ import torch
 from torch import nn
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from hyper_rl.unified_execution.modules.flash_attention_v4 import (
+from hyper_rl.unified_execution.ops.attention.flash_attention_v4 import (
     dense_attention, require_attention_provider, varlen_attention,
 )
 from hyper_rl.unified_execution.models.structure import training_sequence_multiple, validate_gqa_execution_path

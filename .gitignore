@@ -117,5 +117,7 @@ issue_hsdp_prefetch/
 
 # Ship the pinned Hyper runtime; keep other local artifacts untracked.
 /.artifacts/*
-!/.artifacts/hyper_parallel-1.2.0.dev20261128+gcb2dabb5-cp312-cp312-linux_aarch64.whl
+!/.artifacts/hyper_parallel-1.2.0+g5d16466e-cp312-cp312-linux_aarch64.whl
+!/.artifacts/antlr4_python3_runtime-4.9.3-py3-none-any.whl
+!/.artifacts/omegaconf-2.3.1-py3-none-any.whl
 !/.artifacts/manifest.json

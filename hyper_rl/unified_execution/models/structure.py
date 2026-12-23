@@ -61,7 +61,7 @@ def model_structure(model: Any) -> dict[str, Any]:
             first_names[identity] = name
     for path, module in model.named_modules():
         if isinstance(module, GroupedExpertsModule):
-            modules[path] = "qwen3_moe.packed_experts"
+            modules[path] = f"{model.config.model_type}.packed_experts"
         if isinstance(module, GroupedQueryAttentionModule):
             modules[path] = f"{GroupedQueryAttentionModule.__module__}.{GroupedQueryAttentionModule.__qualname__}"
     return {"modules": modules, "parameters": parameters, "aliases": aliases}

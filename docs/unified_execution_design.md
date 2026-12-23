@@ -6,7 +6,7 @@
 
 ## 已验证组件的复用
 
-新模型复用已有 HP 组件时，在训练配方中声明需要的替换即可。HP 完成模型构造和 TP/SP 切分后，rollout 在图捕获前遍历实际模块，为兼容的 GQA 绑定融合的 `project_qkv`，为行投影绑定推理 PIK。GQA 的 `forward` 和输出投影仍通过 HP 的入口执行。接入新模型时，应通过实际 worker 构造入口检查绑定结果。[worker 组件绑定](../hyper_rl/unified_execution/vllm/qwen3.py)
+新模型复用已有 HP 组件时，在训练配方中声明需要的替换即可。HP 完成模型构造和 TP/SP 切分后，rollout 在图捕获前遍历实际模块，为兼容的 GQA 绑定融合的 `project_qkv`，为行投影绑定推理 PIK。GQA 的 `forward` 和输出投影仍通过 HP 的入口执行。接入新模型时，应通过实际 worker 构造入口检查绑定结果。[worker 组件绑定](../hyper_rl/unified_execution/models/qwen3/rollout.py)
 
 - **组件证据可复用。** 对相同算术和已覆盖的设备、精度、布局、并行规约，沿用组件的逐位、图回放与性能证据。比如任意替换产生的 `PikLinear` 都能使用同一个两叶规约，实际命中由绑定后的 TP 组、叶布局和传输方式决定。
 - **模型接线只需轻量核对。** 确认实际替换覆盖、权重映射及运行时分支，用一组真实 token 核对完整链路。相同组件迁移无需逐模型重复整套算子测试或性能矩阵。
@@ -23,7 +23,7 @@
 ## 第一步：共享模型定义，打通加载和发布
 
 1. 用现有 HP 训练入口取得最小可运行拓扑上的参考 forward、loss 和非零梯度。能放下时从单卡开始；必须分片的大模型可用保留完整专家、头数和状态维度的裁层模型定位问题，再用完整 checkpoint 验证。
-2. 在 [models](../hyper_rl/unified_execution/models/) 声明模型族、builder、特殊层与投影位置。在 [vLLM 插件](../hyper_rl/rollout/vllm_plugin.py) 注册推理入口，由 worker 按自己的拓扑构建模型。训练配方在 RL YAML 中显式声明。模型骨架和逻辑参数语义复用 HP；用于一致性的运行时适配放在 [unified_execution](../hyper_rl/unified_execution/)，保持公共训练源码可独立使用。
+2. 在 [模型目录](../hyper_rl/unified_execution/models/) 的 `registration.py` 声明模型族、构建入口、特殊层及投影位置。注册表自动发现声明。[vLLM 插件](../hyper_rl/rollout/vllm_plugin.py) 只加载支持 Trainer 协议的入口，直接引擎适配可参考 [DS4.1](../hyper_rl/unified_execution/models/deepseek_v41/README.md)。训练配方在 RL YAML 中显式声明。模型骨架和逻辑参数语义复用 HP；用于一致性的运行时适配放在 [unified_execution](../hyper_rl/unified_execution/)，保持公共训练源码可独立使用。
    对目标镜像已有实现的 Attention、MoE、GDN，**从接入第一天就把 vLLM 原生完整组件作为 rollout 的首选候选**。先在原生 worker 记录实际命中的后端、输入输出布局、状态和计时，再在共享 decoder 的一层接入相同组件。保留原生的调度、缓存、图和可用的融合路径，记录桥接所需的重排、通信及权重预打包成本。缺少目标设备或拓扑实现时，以已验证的共享后端起步。
 3. 为每组融合或共享参数及影响前向的持久 buffer 写清“逻辑名称和切片 → 目标 rank → 本地布局 → 写入对象”。重点核对 Q/K/V 头排列、gate/up 的打包顺序、expert ID、词表 padding、权重别名，以及路由偏置（如 FP32 `expert_bias`）或缩放等非参数状态以原精度同步。每个推理参数或状态只由一个 loader 负责分片；若用 native 组件接管物理布局，也由该组件负责原址刷新预打包存储。[加载边界](../hyper_rl/unified_execution/vllm/weight_loader.py) · [发布协议](../hyper_rl/weight_sync/)
 4. 分别验证从 checkpoint 冷启动和在线发布。用一次确实改变专家或投影参数的更新，核对目标 shard 的字节或逆布局后的逻辑张量、所有预期接收者的确认和可服务的策略版本，再用同一 token 前缀重放。覆盖 sleep/wake、旧版本 KV 或递归缓存失效、新版本首个请求。发布中断时验证服务不会暴露混合版本；恢复或回滚后再开放采样。
@@ -32,7 +32,7 @@
 
 ### 用下一个模型检验适配边界
 
-模型族负责三件事：识别层与逻辑参数，解释特殊组件的状态，定义逻辑权重到原生组件的映射。共享代码负责按同一组 token 运行对照、核对策略版本并定位首个差异。当前模型族已有注册入口，Attention 校验和专家 loader 中仍有 Qwen3 专属判断。接入结构不同的模型时，把实际遇到的差异放回所属模型族，再根据两个模型共同需要的操作提取接口。[模型族注册](../hyper_rl/unified_execution/models/registry.py) · [结构校验](../hyper_rl/unified_execution/models/structure.py) · [权重 loader](../hyper_rl/unified_execution/vllm/weight_loader.py)
+模型族负责三件事：识别层与逻辑参数，解释特殊组件的状态，定义逻辑权重到原生组件的映射。共享代码负责按同一组 token 运行对照、核对策略版本并定位首个差异。Qwen3 的注意力转换和逻辑专家权重约定由[模型声明](../hyper_rl/unified_execution/models/qwen3/registration.py)指定，DS4.1 使用自己的全量 HP 快照加载流程。两者共用[专家分片和路由接口](../hyper_rl/unified_execution/ops/moe/routing.py)。[模型族注册](../hyper_rl/unified_execution/models/registry.py) · [结构校验](../hyper_rl/unified_execution/models/structure.py) · [权重 loader](../hyper_rl/unified_execution/vllm/weight_loader.py)
 
 例如接入带 GDN 的混合模型，模型适配提供卷积状态、递归状态和 chunk 边界的读写方式，沿用同一套执行与比较流程。验收记录同时列出改动涉及的共享文件及原因、直接复用的测试，以及从发现概率偏差到定位首个分叉所用的时间。这些记录用于判断哪部分值得通用化。
 
@@ -47,7 +47,7 @@
 | Actor 评分 forward | 在同版本权重上按原 token、位置和 mask 独立重算 | packing 边界、next-token 移位、词表归一化 |
 | Actor 训练 forward | 在定义好的随机性策略下启用 autograd，核对用于 loss 的 action 概率，并运行非零反向 | 训练专用分支、融合、激活重算、梯度同步与 loss 缩放 |
 
-**结构检查与最终执行检查分两次做。** 当前 Qwen3 推理入口先调用 `capture_training_structure()` 核对 HP 模型，再安装分页 Attention 桥接。保留这项检查以发现建模和参数映射偏差。对于后来替换或融合的组件，建议在安装完成后记录各执行位置实际绑定的实现，首次图捕获或重放时补记按输入档位选择的实际后端。[当前安装顺序](../hyper_rl/unified_execution/vllm/qwen3.py)
+**结构检查与最终执行检查分两次做。** 当前 Qwen3 推理入口先调用 `capture_training_structure()` 核对 HP 模型，再安装分页 Attention 桥接。保留这项检查以发现建模和参数映射偏差。对于后来替换或融合的组件，建议在安装完成后记录各执行位置实际绑定的实现，首次图捕获或重放时补记按输入档位选择的实际后端。[当前安装顺序](../hyper_rl/unified_execution/models/qwen3/rollout.py)
 
 每条记录关联逻辑层、输入输出的 token/head/expert 身份、权重 shard 与版本、累加 dtype、规约和舍入点、实际调用的实现以及适用拓扑和图档位。例如对 MoE 的 combine，应能查到某个 token 的贡献来自哪些 top-k 槽、在哪一步乘 router 权重，以及该次运行由哪个后端完成合并。训练与推理可以绑定不同实现，分别核对各自的绑定与声明，再用固定输入检验两者的数值。启动时的结构或配方指纹通过，只能覆盖其实际检查的范围。
 

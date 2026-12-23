@@ -35,7 +35,7 @@ from vllm_ascend.attention.attention_v1 import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 
-from hyper_rl.unified_execution.modules.flash_attention_v4 import (
+from hyper_rl.unified_execution.ops.attention.flash_attention_v4 import (
     prepare_scheduler_metadata,
     require_attention_provider,
     varlen_attention,

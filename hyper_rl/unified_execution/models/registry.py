@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import importlib
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-
-from .qwen3 import QWEN3_MODELS
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
 
 
 def resolve_runtime_symbol(target: str) -> object:
@@ -34,12 +36,21 @@ class ModelFamily:
 
     model_type: str
     vllm_architecture: str
+    rollout_module: str
     execution_targets: dict[str, str]
     builder_target: str
-    gqa_factory: str
+    gqa_factory: str | None
     row_projections: tuple[str, ...]
     attention_attribute: str = "self_attn"
     attention_output: str = "o_proj"
+    in_process_only: bool = False
+    expert_paths: Callable[[Any], Iterable[str]] | None = None
+    expert_weight_suffix: str | None = None
+
+    @property
+    def rollout_target(self) -> str:
+        """Return the worker class path without importing its runtime."""
+        return f"{self.rollout_module}.{self.vllm_architecture}"
 
     @property
     def moe(self) -> bool:
@@ -51,16 +62,40 @@ class ModelFamily:
         return {role: resolve_runtime_symbol(target) for role, target in self.execution_targets.items()}
 
 
-_FAMILIES = {options["model_type"]: ModelFamily(**options) for options in QWEN3_MODELS}
+def _index(families: Iterable[ModelFamily]) -> dict[str, ModelFamily]:
+    result = {}
+    architectures = set()
+    for family in families:
+        if not isinstance(family, ModelFamily):
+            raise TypeError("Expected ModelFamily in FAMILIES")
+        if family.model_type in result:
+            raise ValueError(f"Duplicate unified model type {family.model_type}")
+        if family.vllm_architecture in architectures:
+            raise ValueError(f"Duplicate vLLM architecture {family.vllm_architecture}")
+        architectures.add(family.vllm_architecture)
+        result[family.model_type] = family
+    return result
 
 
-def model_families() -> tuple[ModelFamily, ...]:
-    """Expose the same supported identities to plan checks and worker registration."""
-    return tuple(_FAMILIES.values())
+@lru_cache(maxsize=1)
+def _families() -> dict[str, ModelFamily]:
+    # Only registration modules are loaded here. Runtime imports require a worker process.
+    registrations = sorted(Path(__file__).parent.glob("*/registration.py"))
+    return _index(
+        family
+        for path in registrations
+        for family in importlib.import_module(f".{path.parent.name}.registration", __package__).FAMILIES
+    )
+
+
+def model_families(*, include_in_process: bool = False) -> tuple[ModelFamily, ...]:
+    """List distributed worker families, optionally including direct-engine adapters."""
+    return tuple(family for family in _families().values() if include_in_process or not family.in_process_only)
 
 
 def get_model_family(model_type: str) -> ModelFamily:
-    """Select a supported family without importing Torch or allocating a model."""
-    if model_type not in _FAMILIES:
+    """Select a model using only its registration metadata."""
+    families = _families()
+    if model_type not in families:
         raise ValueError(f"Unsupported unified execution model family: {model_type!r}")
-    return _FAMILIES[model_type]
+    return families[model_type]

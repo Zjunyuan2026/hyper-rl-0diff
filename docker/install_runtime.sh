@@ -22,9 +22,9 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 rl_source_root=$(cd -- "${script_dir}/.." && pwd)
 rl_install_dir=$(mktemp -d /tmp/hyper-rl-install.XXXXXX)
 cp "${rl_source_root}/pyproject.toml" "${rl_install_dir}/"
-cp "${rl_source_root}/requirements.txt" "${rl_install_dir}/"
+cp "${rl_source_root}/requirements.txt" "${rl_source_root}/MANIFEST.in" "${rl_install_dir}/"
 cp -r "${rl_source_root}/hyper_rl" "${rl_install_dir}/hyper_rl"
-python -m pip install --no-index --no-deps --find-links "${rl_source_root}/.artifacts" "hyper_parallel==1.2.0.dev20261128+gcb2dabb5"
+python -m pip install --no-index --find-links "${rl_source_root}/.artifacts" -r "${rl_source_root}/requirements.txt"
 python -m pip install --no-deps --no-build-isolation "${rl_install_dir}"
 python -m pip check
 python - <<'PYTHON'

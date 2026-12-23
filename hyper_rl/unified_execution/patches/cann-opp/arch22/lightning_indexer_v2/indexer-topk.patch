@@ -1,0 +1,99 @@
+--- a/impl/ops_transformer/ascendc/lightning_indexer_v2/op_kernel/arch22/lightning_indexer_v2_service_vector_arch22.h
++++ b/impl/ops_transformer/ascendc/lightning_indexer_v2/op_kernel/arch22/lightning_indexer_v2_service_vector_arch22.h
+@@ -139,7 +139,12 @@
+ 
+     // 基本块执行前初始化UB和GM
+     // step1. 初始化一个有序索引 0 - s2BaseSize_
+-    ArithProgression<int32_t>(globalTopkIndice_, 0, 1, s2BaseSize_);
++    if (constInfo_.sparseCount == 512) {
++        // Reverse byte offsets for the stable score sort. Larger logical IDs win exact ties.
++        ArithProgression<int32_t>(globalTopkIndice_, (s2BaseSize_ - 1) * 4, -4, s2BaseSize_);
++    } else {
++        ArithProgression<int32_t>(globalTopkIndice_, 0, 1, s2BaseSize_);
++    }
+     // step2. globalTopkUb_ [CeilDiv(s1BaseSize_, 2), BASE_TOPK, 2]   -inf,-1
+     InitSortOutBuf(globalTopkUb_, CeilDiv(s1BaseSize_, 2) * virTopK * 2);
+ 
+@@ -342,20 +347,37 @@
+             LocalTensor<float> sortScoreUb = reduceOutBuff;
+             LocalTensor<float> sortIndiceUb = reduceOutBuff[cuS2LenVecAlign];
+             PipeBarrier<PIPE_V>();
+-            Duplicate(sortScoreUb.template ReinterpretCast<int32_t>(), LIServiceVec::NEG_INF, cuS2LenVecAlign);
+-            PipeBarrier<PIPE_V>();
+-            Adds(sortScoreUb, reduceOutInner, 0.0f, cuS2Len);
+-            PipeBarrier<PIPE_V>();
+             LocalTensor<int32_t> sortIndiceUbInt = sortIndiceUb.template ReinterpretCast<int32_t>();
+-            // 无效数据索引填充为-1
+-            if (cuS2LenVecAlign != cuS2Len) {
+-                Duplicate(sortIndiceUbInt, -1, cuS2LenVecAlign);
++            if (constInfo_.sparseCount == 512) {
++                // Read the full aligned block in reverse, then invalidate the unused leading lanes.
++                Gather(sortScoreUb, reduceOutInner, globalTopkIndice_.template ReinterpretCast<uint32_t>(),
++                       0, cuS2LenVecAlign);
+                 PipeBarrier<PIPE_V>();
++                // Reuse byte offsets in the vector pipeline; this buffer just held the reduced scores.
++                ShiftRight<int32_t>(sortIndiceUbInt, globalTopkIndice_, 2, cuS2LenVecAlign);
++                PipeBarrier<PIPE_V>();
++                Adds(sortIndiceUbInt, sortIndiceUbInt, static_cast<int32_t>(cuBaseS2Idx), cuS2LenVecAlign);
++                PipeBarrier<PIPE_V>();
++                if (cuS2LenVecAlign != cuS2Len) {
++                    Duplicate(sortScoreUb.template ReinterpretCast<int32_t>(), LIServiceVec::NEG_INF,
++                              cuS2LenVecAlign - cuS2Len);
++                    Duplicate(sortIndiceUbInt, -1, cuS2LenVecAlign - cuS2Len);
++                }
++            } else {
++                Duplicate(sortScoreUb.template ReinterpretCast<int32_t>(), LIServiceVec::NEG_INF, cuS2LenVecAlign);
++                PipeBarrier<PIPE_V>();
++                Adds(sortScoreUb, reduceOutInner, 0.0f, cuS2Len);
++                PipeBarrier<PIPE_V>();
++                if (cuS2LenVecAlign != cuS2Len) {
++                    Duplicate(sortIndiceUbInt, -1, cuS2LenVecAlign);
++                    PipeBarrier<PIPE_V>();
++                }
++                Adds(sortIndiceUbInt, globalTopkIndice_, static_cast<int32_t>(cuBaseS2Idx), cuS2Len);
+             }
+-            Adds(sortIndiceUbInt, globalTopkIndice_, static_cast<int32_t>(cuBaseS2Idx), cuS2Len);
+             PipeBarrier<PIPE_V>();
+             LocalTensor<float> tmpSortBuf = outQueue_.AllocTensor<float>();
+-            if (info.actS1Size > 4 || constInfo_.isSparseCountOver2K) {
++            // MergeSort gives the new (higher-ID) block priority. Use it for short queries as well.
++            if (constInfo_.sparseCount == 512 || info.actS1Size > 4 || constInfo_.isSparseCountOver2K) {
+                 // info.actS1Size > 4 则单个vector核内处理的 s1>2，缓存方案无法处理
+                 LIServiceVec::SortAll(reduceOutBuff, tmpSortBuf,
+                                       cuS2LenVecAlign); //  cuS2LenVecAlign <= s2BaseSize_, fill -inf
+@@ -605,10 +627,13 @@
+                 params.repeatTimes = 1;
+ 
+                 AscendC::MrgSortSrcList<float> srcList;
+-                srcList.src1 = curValueIdxUb[0];
+-                srcList.src2 = curValueIdxUb[2 * BASE_TOPK];
+-                srcList.src3 = curValueIdxUb[4 * BASE_TOPK];
+-                srcList.src4 = curValueIdxUb[6 * BASE_TOPK];
++                // Later cores own higher IDs. Reverse only the active lists, including the accumulated prefix.
++                const bool reverse = constInfo_.sparseCount == 512;
++                srcList.src1 = curValueIdxUb[reverse ? (acc_list_num - 1) * 2 * BASE_TOPK : 0];
++                srcList.src2 = curValueIdxUb[reverse ? (acc_list_num - 2) * 2 * BASE_TOPK : 2 * BASE_TOPK];
++                srcList.src3 = curValueIdxUb[reverse && acc_list_num >= 3 ?
++                    (acc_list_num - 3) * 2 * BASE_TOPK : 4 * BASE_TOPK];
++                srcList.src4 = curValueIdxUb[reverse ? 0 : 6 * BASE_TOPK];
+                 SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+                 MrgSort(tmpUb, srcList, params);
+                 PipeBarrier<PIPE_V>();
+@@ -645,10 +670,13 @@
+             params.repeatTimes = 1;
+ 
+             AscendC::MrgSortSrcList<float> srcList;
+-            srcList.src1 = curValueIdxUb[0];
+-            srcList.src2 = curValueIdxUb[2 * BASE_TOPK];
+-            srcList.src3 = curValueIdxUb[4 * BASE_TOPK];
+-            srcList.src4 = curValueIdxUb[6 * BASE_TOPK];
++            // Later cores own higher IDs. Reverse only the active lists, including the accumulated prefix.
++            const bool reverse = constInfo_.sparseCount == 512;
++            srcList.src1 = curValueIdxUb[reverse ? (acc_list_num - 1) * 2 * BASE_TOPK : 0];
++            srcList.src2 = curValueIdxUb[reverse ? (acc_list_num - 2) * 2 * BASE_TOPK : 2 * BASE_TOPK];
++            srcList.src3 = curValueIdxUb[reverse && acc_list_num >= 3 ?
++                    (acc_list_num - 3) * 2 * BASE_TOPK : 4 * BASE_TOPK];
++            srcList.src4 = curValueIdxUb[reverse ? 0 : 6 * BASE_TOPK];
+             SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+             MrgSort(tmpUb, srcList, params);
+             PipeBarrier<PIPE_V>();

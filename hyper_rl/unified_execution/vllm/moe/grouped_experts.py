@@ -18,7 +18,6 @@ from typing import Any
 import torch
 
 from hyper_parallel.components.checkpoint.load_groups import local_target_tensor
-from hyper_parallel.components.functional.moe_token_unpermute import moe_token_unpermute
 from hyper_parallel.components.modules.module_family import ModuleFamily, VariantRule, build_family, register_module_family
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import validate_ep_layout
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
@@ -27,7 +26,8 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts impor
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts_family import grouped_experts_sharding
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
 from hyper_parallel.models.replacement import module_replacement
-from hyper_rl.unified_execution.vllm.moe.fused_experts import AscendFusedExpertsBackend
+from hyper_rl.unified_execution.ops.moe.routing import run_experts
+from hyper_rl.unified_execution.vllm.moe.all_gather import AllGather, InputMajorWeights
 
 
 class RolloutEPGroupedExperts(GroupedExpertsModule):
@@ -61,21 +61,7 @@ def rollout_experts(states: torch.Tensor, indices: torch.Tensor, weights: torch.
     from vllm.forward_context import get_forward_context  # pylint: disable=import-outside-toplevel
 
     backend = get_forward_context().no_compile_layers[backend_key]
-    local_rows = states.shape[0]
-    if not local_rows and backend.source_group is None:
-        return torch.empty_like(states)
-
-    packed, counts, ids, inverse, bucket = backend.token_dispatch(states, indices)
-    values = backend.compute_experts(packed, counts, gate_up, down)
-    slots = backend.token_combine(values, ids, inverse, local_rows, bucket)
-
-    # An empty source still participates in EP collectives for other ranks.
-    if not local_rows:
-        return slots.new_empty((0, states.shape[-1]))
-    # Slots already have router order. HP training supplies its actual inverse
-    # permutation to this same operator; rollout supplies the identity.
-    inverse = torch.arange(indices.numel(), dtype=torch.int32, device=slots.device)
-    return moe_token_unpermute(slots.flatten(0, 1), inverse, weights.contiguous())
+    return run_experts(backend, InputMajorWeights(gate_up, down), states, indices, weights)
 
 
 @rollout_experts.register_fake
@@ -102,7 +88,7 @@ register_module_family(ModuleFamily(
 @torch.no_grad()
 def register_expert_backend(
     model: torch.nn.Module, config: Any, topology: Any, prefix: str,
-) -> AscendFusedExpertsBackend:
+) -> AllGather:
     """Share communication state across layers; graph nodes carry explicit per-layer weights."""
     key = f"{prefix}.hyper_rl.experts" if prefix else "hyper_rl.experts"
     registry = config.compilation_config.static_forward_context
@@ -110,7 +96,7 @@ def register_expert_backend(
         raise ValueError(f"Rollout experts already registered at {key}")
     layers = [module for module in model.modules() if isinstance(module, RolloutEPGroupedExperts)]
     group, = {layer.ep_group for layer in layers}
-    backend = AscendFusedExpertsBackend(config, group, topology)
+    backend = AllGather(config, group, topology)
     for layer in layers:
         for parameter in (layer.gate_up_proj, layer.down_proj):
             local = local_target_tensor(parameter)

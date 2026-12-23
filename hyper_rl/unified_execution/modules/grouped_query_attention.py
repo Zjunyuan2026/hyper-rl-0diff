@@ -22,9 +22,8 @@ from typing import Any
 
 from torch import nn
 
-from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
 from hyper_parallel.components.modules.attention.grouped_query_attention.cp_grouped_query_attention import (
-    CPGroupedQueryAttentionModule,
+    build_cp_grouped_query_attention,
 )
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
@@ -46,17 +45,14 @@ def build_grouped_query_attention(
     """Build local or CP GQA with a PIK output projection and native HP sharding."""
     # Convert the source model's QKV weights before selecting the HP parallel module.
     family = get_model_family(module.config.model_type)
+    if family.gqa_factory is None:
+        raise ValueError(f"{family.model_type} does not declare a GQA conversion")
     gqa_factory = resolve_runtime_symbol(family.gqa_factory)
-    if module.config.model_type == "qwen3_moe":
-        # The enclosing attention owns these norm parameters in its native layout.
-        # Construct the same fused norm math without separate child-family ownership.
-        local_gqa = GroupedQueryAttentionModule(module=module)
-        for name in ("q_norm", "k_norm"):
-            setattr(local_gqa, name, RMSNormModule(module=getattr(local_gqa, name)))
-    else:
-        local_gqa = gqa_factory(module=module, module_fqn=module_fqn, context={})
+    local_gqa = gqa_factory(module=module, module_fqn=module_fqn, context={})
     if context.get("cp"):
-        gqa = CPGroupedQueryAttentionModule(module=local_gqa, ulysses_degree=1)
+        gqa = build_cp_grouped_query_attention(
+            module=local_gqa, kv_cp_size=context["mesh"].cp_size, ulysses_cp_size=1, ring_cp_size=1,
+        )
         parallel_spec = gqa.parallel_module_spec()
     else:
         gqa = GroupedQueryAttentionModule(module=local_gqa)

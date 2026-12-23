@@ -186,6 +186,8 @@ def validate_unified_config(config: Mapping[str, Any]) -> None:
     attention_backend = _validate_consistency_selection(consistency)
     model, train, rollout = (_mapping(config, name) for name in ("model", "train", "rollout"))
     family = get_model_family(model.get("name"))
+    if family.in_process_only:
+        raise ValueError(f"{family.model_type} currently requires the single-process vLLM baseline")
     accelerator, vllm = _mapping(train, "accelerator"), _mapping(rollout, "vllm")
     if rollout.get("engine", "vllm") != "vllm":
         raise ValueError("Unified execution requires vLLM rollout")
@@ -339,10 +341,14 @@ def _make_payload(entries: list, attn_implementation: str, training: Mapping, in
         "attention_backend": attention_backend,
     }
     family = get_model_family(model_family)
+    if family.in_process_only:
+        raise ValueError(f"{model_family} does not support distributed worker payloads")
     validate_pik_contract(entries, batch_invariant, model_family, training, inference)
+    # Preserve the original schema-v1 dense Qwen3 fingerprint. Every other family has its own identity.
+    if family.model_type != "qwen3":
+        result["model_family"] = family.model_type
     if family.moe:
         _validate_moe_parallelism(result["training_parallelism"], result["parallelism"])
-        result["model_family"] = family.model_type
         if expert_parallelism is not None:
             result["expert_parallelism"] = _validate_expert_options(expert_parallelism)
     elif expert_parallelism is not None:

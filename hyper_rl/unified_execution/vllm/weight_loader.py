@@ -33,6 +33,7 @@ from hyper_parallel.components.checkpoint.load_groups import (
 from hyper_parallel.core.dtensor.dtensor import distribute_tensor
 from hyper_parallel.core.dtensor.layout import infer_slice_area_by_layout
 from hyper_parallel.core.dtensor.placement_types import Replicate, Shard
+from hyper_rl.unified_execution.models import model_families
 from hyper_rl.weight_sync.model_adapter import expert_weight_slices
 
 
@@ -71,9 +72,11 @@ class LogicalWeightLoader:
         self.required: dict[int, set[str]] = {}
         self.seen: set[str] = set()
         self.active = False
+        model_type = getattr(getattr(model, "config", None), "model_type", None)
+        suffix = next((family.expert_weight_suffix for family in model_families()
+                       if family.model_type == model_type), None)
         for module_name, module in model.named_modules():
-            if (getattr(getattr(model, "config", None), "model_type", None) == "qwen3_moe"
-                    and module_name.endswith(".mlp.experts")):
+            if suffix and module_name.endswith(suffix):
                 self._add_experts(module_name, model.config)
                 continue
             make_transforms = getattr(module, "make_transforms", None)

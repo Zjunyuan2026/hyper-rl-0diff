@@ -10,8 +10,8 @@
 
 | 环境用途 | 建议虚拟环境 | `uv sync` 参数 | 说明 |
 | --- | --- | --- | --- |
-| 轻量测试（全量 UT，节点加载 CANN） | `.venv-cpu` | `--frozen --group test` | 无需本地 `.artifacts/` wheel，`hyper-parallel` 自动从官方固定日归档拉取（`--frozen` 跳过对 `.artifacts/` 的全量锁校验） |
-| 8 卡 NPU 测试（全部 ST L0/L1） | `.venv-npu` | `--locked --group gate-npu` | 需在 `.artifacts/` 放入 3 个托管 wheel，`--locked` 同时校验其完整性 |
+| 轻量测试（全量 UT，节点加载 CANN） | `.venv-cpu` | `--frozen --group test` | 使用仓库自带的 HyperParallel wheel。CPU 门禁无需另外准备三个 NPU 专用制品 |
+| 8 卡 NPU 测试（全部 ST L0/L1） | `.venv-npu` | `--locked --group gate-npu` | 需在 `.artifacts/` 额外放入 3 个托管 wheel，`--locked` 同时校验其完整性 |
 | 门禁调度工具（按需叠加） | 按需 | `--group smoke-test` | 包含 `dev` 组与门禁调度依赖，与 `gate-npu` 零冲突共存 |
 
 三个需要提前放入待测 checkout 根目录 `.artifacts/` 的托管 wheel（后续迁入制品库后替换为固定 URL）：

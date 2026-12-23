@@ -57,7 +57,7 @@ def build_inference_model(hf_config: Any, plan_overrides: list[dict], *,
     family = get_model_family(getattr(hf_config, "model_type", None))
     model_class = resolve_runtime_symbol(family.builder_target)
     if getattr(hf_config, "attention_dropout", 0.0) != 0.0:
-        raise ValueError("Unified Qwen3 requires attention_dropout=0")
+        raise ValueError("Unified GQA requires attention_dropout=0")
     entries = deepcopy(plan_overrides)
     replicated_expert_parents = []
     for entry in entries:
@@ -72,11 +72,9 @@ def build_inference_model(hf_config: Any, plan_overrides: list[dict], *,
                 # HP's training TP-extend-EP template splits router input rows even
                 # without dense SP. Rollout's no-SP experts consume replicated rows.
                 # Match only the parents of explicitly selected routed experts.
-                for index in range(hf_config.num_hidden_layers):
-                    if (index in hf_config.mlp_only_layers
-                            or (index + 1) % hf_config.decoder_sparse_step):
-                        continue
-                    expert_path = f"model.layers.{index}.mlp.experts"
+                if family.expert_paths is None:
+                    raise ValueError(f"{family.model_type} has no replicated expert placement")
+                for expert_path in family.expert_paths(hf_config):
                     if any(fnmatchcase(expert_path, pattern) for pattern in patterns):
                         replicated_expert_parents.append(expert_path.removesuffix(".experts"))
     for parent in replicated_expert_parents:

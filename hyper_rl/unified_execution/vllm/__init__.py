@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""vLLM adapters for the shared HyperParallel Qwen3 execution model."""
+"""Shared vLLM worker, cache, graph and weight publication adapters."""

@@ -27,7 +27,7 @@ from unittest.mock import Mock, patch
 import torch
 
 import hyper_rl
-from hyper_rl.unified_execution.modules import flash_attention_v4 as shared_attention
+from hyper_rl.unified_execution.ops.attention import flash_attention_v4 as shared_attention
 from hyper_rl.unified_execution.vllm.pcp_log_probs import compute_pcp_token_log_probs
 
 

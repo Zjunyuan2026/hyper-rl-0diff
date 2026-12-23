@@ -12,18 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Worker-only compilation registration around the unchanged HP model adapter."""
+"""Lazy, stable vLLM plugin targets for distributed workers."""
 
-from vllm.compilation.decorators import support_torch_compile
-
-from hyper_rl.unified_execution.vllm.qwen3 import Qwen3RolloutModel
+from hyper_rl.unified_execution.models import model_families, resolve_runtime_symbol
 
 
-@support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": 0, "inputs_embeds": 0})
-class HyperParallelQwen3ForCausalLM(Qwen3RolloutModel):
-    """Expose the HP forward to vLLM's compiler without replacing its modules."""
-
-
-@support_torch_compile(dynamic_arg_dims={"input_ids": 0, "positions": 0, "inputs_embeds": 0})
-class HyperParallelQwen3MoeForCausalLM(Qwen3RolloutModel):
-    """Compile the shared protocol with the existing HP MoE components."""
+def __getattr__(name: str) -> object:
+    """Load only the requested worker, keeping direct-engine adapters out of the plugin."""
+    for family in model_families():
+        if family.vllm_architecture == name:
+            return resolve_runtime_symbol(family.rollout_target)
+    raise AttributeError(name)

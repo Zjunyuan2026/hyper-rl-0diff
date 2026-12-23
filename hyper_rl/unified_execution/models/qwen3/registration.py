@@ -14,28 +14,42 @@
 # ============================================================================
 """Qwen3 family structure; all implementation choices remain explicit in RL YAML."""
 
+from collections.abc import Iterator
+from typing import Any
 
-QWEN3_MODELS = (
-    {
-        "model_type": "qwen3",
-        "vllm_architecture": "HyperParallelQwen3ForCausalLM",
-        "execution_targets": {
+from ..registry import ModelFamily
+
+
+def _expert_paths(config: Any) -> Iterator[str]:
+    for index in range(config.num_hidden_layers):
+        if index not in config.mlp_only_layers and (index + 1) % config.decoder_sparse_step == 0:
+            yield f"model.layers.{index}.mlp.experts"
+
+
+_ROLLOUT = "hyper_rl.unified_execution.models.qwen3.entrypoints"
+_ATTENTION = "hyper_rl.unified_execution.models.qwen3.attention"
+
+FAMILIES = (
+    ModelFamily(
+        rollout_module=_ROLLOUT,
+        model_type="qwen3",
+        vllm_architecture="HyperParallelQwen3ForCausalLM",
+        execution_targets={
             "causal_lm": "transformers.models.qwen3.modeling_qwen3.Qwen3ForCausalLM",
             "decoder": "transformers.models.qwen3.modeling_qwen3.Qwen3Model",
             "layer": "transformers.models.qwen3.modeling_qwen3.Qwen3DecoderLayer",
             "attention": "transformers.models.qwen3.modeling_qwen3.Qwen3Attention",
             "rotary": "transformers.models.qwen3.modeling_qwen3.Qwen3RotaryEmbedding",
         },
-        "builder_target": "hyper_rl.workers.adapters.qwen3.Qwen3AutoModel",
-        "gqa_factory": (
-            "hyper_parallel.models.qwen3.adapter.conversion.module_replacement.replace_qwen3_flash_attention"
-        ),
-        "row_projections": ("*.self_attn.o_proj", "*.mlp.down_proj"),
-    },
-    {
-        "model_type": "qwen3_moe",
-        "vllm_architecture": "HyperParallelQwen3MoeForCausalLM",
-        "execution_targets": {
+        builder_target="hyper_rl.workers.adapters.qwen3.Qwen3AutoModel",
+        gqa_factory=f"{_ATTENTION}.dense_attention",
+        row_projections=("*.self_attn.o_proj", "*.mlp.down_proj"),
+    ),
+    ModelFamily(
+        rollout_module=_ROLLOUT,
+        model_type="qwen3_moe",
+        vllm_architecture="HyperParallelQwen3MoeForCausalLM",
+        execution_targets={
             "causal_lm": "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeForCausalLM",
             "decoder": "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeModel",
             "layer": "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeDecoderLayer",
@@ -44,10 +58,10 @@ QWEN3_MODELS = (
             "router": "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeTopKRouter",
             "moe_block": "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeSparseMoeBlock",
         },
-        "builder_target": "hyper_rl.workers.adapters.qwen3.Qwen3AutoModel",
-        "gqa_factory": (
-            "hyper_parallel.models.qwen3_moe.adapter.conversion.module_replacement.replace_qwen3_moe_flash_attention"
-        ),
-        "row_projections": ("*.self_attn.o_proj",),
-    },
+        builder_target="hyper_rl.workers.adapters.qwen3.Qwen3AutoModel",
+        gqa_factory=f"{_ATTENTION}.moe_attention",
+        expert_paths=_expert_paths,
+        expert_weight_suffix=".mlp.experts",
+        row_projections=("*.self_attn.o_proj",),
+    ),
 )

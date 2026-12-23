@@ -1,12 +1,24 @@
 {
   "distribution": "hyper_parallel",
-  "version": "1.2.0.dev20261128+gcb2dabb5",
-  "filename": "hyper_parallel-1.2.0.dev20261128+gcb2dabb5-cp312-cp312-linux_aarch64.whl",
-  "sha256": "ca9975fb970fc664c6dc6c9e3e72234857530aa90c20046890616e5aac559b60",
-  "size_bytes": 6756838,
+  "version": "1.2.0+g5d16466e",
+  "filename": "hyper_parallel-1.2.0+g5d16466e-cp312-cp312-linux_aarch64.whl",
+  "sha256": "2b35c1c62062c7c4f97a7188b140712886a9e6a3fb941d2fb0385162e570d7a1",
+  "size_bytes": 4740776,
   "source_repository": "https://github.com/mindspore-ai/hyper-parallel",
-  "source_commit": "cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d",
+  "source_commit": "5d16466eec961198cdde9de3bf1aff6b8613dcb3",
   "python": "CPython 3.12",
   "platform": "Linux aarch64",
-  "version_note": "Built from the pinned upstream commit; not an official upstream release."
+  "version_note": "Built from the pinned upstream commit; not an official upstream release.",
+  "offline_dependencies": [
+    {
+      "filename": "antlr4_python3_runtime-4.9.3-py3-none-any.whl",
+      "sha256": "1586939cc0b1daffab99047917a05f76929866322782b6b9e72c03a7396bc859",
+      "source": "https://pypi.org/project/antlr4-python3-runtime/4.9.3/"
+    },
+    {
+      "filename": "omegaconf-2.3.1-py3-none-any.whl",
+      "sha256": "3d701d14e9a8828f1edd28bb70b725908b34277cdd72cf7d6a83f94dadc6b6a0",
+      "source": "https://pypi.org/project/omegaconf/2.3.1/"
+    }
+  ]
 }

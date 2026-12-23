@@ -142,6 +142,19 @@ wheels = [
 ]
 
 [[package]]
+name = "antlr4-python3-runtime"
+version = "4.9.3"
+source = { path = ".artifacts/antlr4_python3_runtime-4.9.3-py3-none-any.whl" }
+wheels = [
+    { filename = "antlr4_python3_runtime-4.9.3-py3-none-any.whl", hash = "sha256:1586939cc0b1daffab99047917a05f76929866322782b6b9e72c03a7396bc859" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "typing", marker = "python_full_version < '3.5'" },
+]
+
+[[package]]
 name = "anyio"
 version = "4.16.0"
 source = { registry = "https://repo.huaweicloud.com/repository/pypi/simple" }
@@ -977,16 +990,16 @@ wheels = [
 
 [[package]]
 name = "hyper-parallel"
-version = "1.2.0.dev0"
-source = { url = "https://repo.mindspore.cn/mindspore/hyper-parallel/version/202611/20261130/master_20261130090956_ee318b14c3a45e22ca194e9c72004e11a6d687ed_newest/unified/aarch64/hyper_parallel-1.2.0.dev0-cp312-cp312-linux_aarch64.whl" }
+version = "1.2.0+g5d16466e"
+source = { path = ".artifacts/hyper_parallel-1.2.0+g5d16466e-cp312-cp312-linux_aarch64.whl" }
 dependencies = [
     { name = "datasets" },
     { name = "einops" },
     { name = "huggingface-hub" },
     { name = "numpy" },
+    { name = "omegaconf" },
     { name = "packaging" },
     { name = "psutil" },
-    { name = "pybind11" },
     { name = "pyyaml" },
     { name = "safetensors" },
     { name = "tokenizers" },
@@ -995,7 +1008,7 @@ dependencies = [
     { name = "transformers" },
 ]
 wheels = [
-    { url = "https://repo.mindspore.cn/mindspore/hyper-parallel/version/202611/20261130/master_20261130090956_ee318b14c3a45e22ca194e9c72004e11a6d687ed_newest/unified/aarch64/hyper_parallel-1.2.0.dev0-cp312-cp312-linux_aarch64.whl", hash = "sha256:2b0498d1883f88e19589ad0dbb0bb8af266008883aeb02bb585c1a46cd2206d8" },
+    { filename = "hyper_parallel-1.2.0+g5d16466e-cp312-cp312-linux_aarch64.whl", hash = "sha256:2b35c1c62062c7c4f97a7188b140712886a9e6a3fb941d2fb0385162e570d7a1" },
 ]
 
 [package.metadata]
@@ -1003,35 +1016,53 @@ requires-dist = [
     { name = "datasets", specifier = ">=2.21.0" },
     { name = "einops", specifier = ">=0.1.0" },
     { name = "huggingface-hub", specifier = ">=1.5.0" },
+    { name = "hyper-multicore", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-10'", specifier = "==0.1.0.dev0" },
+    { name = "hyper-multicore", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-11'", specifier = "==0.1.0.dev0" },
+    { name = "hyper-multicore", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-12'", specifier = "==0.1.0.dev0" },
+    { name = "hyper-multicore", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-13'", specifier = "==0.1.0.dev0" },
+    { name = "hyper-multicore", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-14'", specifier = "==0.1.0.dev0" },
+    { name = "hyper-multicore", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-9'", specifier = "==0.1.0.dev0" },
     { name = "numpy", specifier = ">=1.26.0,<3.0.0" },
+    { name = "omegaconf", specifier = ">=2.2,<2.4" },
     { name = "packaging", specifier = ">=22.0" },
     { name = "psutil", specifier = ">=5.9.6" },
-    { name = "pybind11", specifier = ">=2.12.0" },
     { name = "pyyaml", specifier = ">=6.0.1" },
     { name = "safetensors", specifier = ">=0.4.3" },
     { name = "tokenizers", specifier = ">=0.22.1" },
-    { name = "torch", marker = "extra == 'all'", specifier = "==2.9.1" },
-    { name = "torch", marker = "extra == 'torch'", specifier = "==2.9.1" },
-    { name = "torch", marker = "extra == 'torch26'", specifier = "==2.6.0" },
-    { name = "torch", marker = "extra == 'torch27'", specifier = "==2.7.1" },
-    { name = "torch", marker = "extra == 'torch29'", specifier = "==2.9.1" },
-    { name = "torch-npu", marker = "extra == 'all'", specifier = "==2.9.1" },
-    { name = "torch-npu", marker = "extra == 'torch'", specifier = "==2.9.1" },
-    { name = "torch-npu", marker = "extra == 'torch26'", specifier = "==2.6.0.post3" },
-    { name = "torch-npu", marker = "extra == 'torch27'", specifier = "==2.7.1" },
-    { name = "torch-npu", marker = "extra == 'torch29'", specifier = "==2.9.1" },
+    { name = "torch", marker = "extra == 'gpu'", specifier = "==2.9.1" },
+    { name = "torch", marker = "extra == 'torch-npu-2-10'", specifier = "==2.10.0" },
+    { name = "torch", marker = "extra == 'torch-npu-2-11'", specifier = "==2.11.0" },
+    { name = "torch", marker = "extra == 'torch-npu-2-12'", specifier = "==2.12.0" },
+    { name = "torch", marker = "extra == 'torch-npu-2-13'", specifier = "==2.13.0" },
+    { name = "torch", marker = "extra == 'torch-npu-2-14'", specifier = "==2.14.0" },
+    { name = "torch", marker = "extra == 'torch-npu-2-9'", specifier = "==2.9.0" },
+    { name = "torch-npu", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-10'", specifier = "==2.10.0.post7" },
+    { name = "torch-npu", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-11'", specifier = "==2.11.0.post3" },
+    { name = "torch-npu", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-12'", specifier = "==2.12.0.post3" },
+    { name = "torch-npu", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-13'", specifier = "==2.13.0" },
+    { name = "torch-npu", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-14'", specifier = "==2.14.0" },
+    { name = "torch-npu", marker = "(sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')) and extra == 'torch-npu-2-9'", specifier = "==2.9.0.post9" },
     { name = "torchdata", specifier = ">=0.10.0" },
+    { name = "torchvision", marker = "(sys_platform != 'linux' or platform_machine != 'x86_64') and extra == 'torch-npu-2-9'", specifier = "==0.24.0" },
+    { name = "torchvision", marker = "(sys_platform == 'linux' and platform_machine == 'x86_64') and extra == 'torch-npu-2-9'", specifier = "==0.24.0+cpu" },
+    { name = "torchvision", marker = "extra == 'torch-npu-2-10'", specifier = "==0.25.0" },
+    { name = "torchvision", marker = "extra == 'torch-npu-2-11'", specifier = "==0.26.0" },
+    { name = "torchvision", marker = "extra == 'torch-npu-2-12'", specifier = "==0.27.0" },
+    { name = "torchvision", marker = "extra == 'torch-npu-2-13'", specifier = "==0.28.0" },
+    { name = "torchvision", marker = "extra == 'torch-npu-2-14'", specifier = "==0.29.0" },
     { name = "tqdm", specifier = ">=4.62.1" },
-    { name = "transformers", specifier = ">=5.11.0" },
+    { name = "transformers", specifier = ">=5.11.0,<5.20" },
 ]
-provides-extras = ["torch", "torch26", "torch27", "torch29", "all"]
+provides-extras = ["gpu", "torch-npu-2-9", "torch-npu-2-10", "torch-npu-2-11", "torch-npu-2-12", "torch-npu-2-13", "torch-npu-2-14"]
 
 [[package]]
 name = "hyper-rl"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "antlr4-python3-runtime" },
     { name = "hyper-parallel" },
+    { name = "omegaconf" },
     { name = "pandas" },
     { name = "pyarrow" },
     { name = "pyyaml" },
@@ -1147,8 +1178,9 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "hyper-parallel", marker = "python_full_version != '3.12.*' or platform_machine != 'aarch64' or sys_platform != 'linux'", specifier = ">=1.2.0.dev0" },
-    { name = "hyper-parallel", marker = "python_full_version == '3.12.*' and platform_machine == 'aarch64' and sys_platform == 'linux'", url = "https://repo.mindspore.cn/mindspore/hyper-parallel/version/202611/20261130/master_20261130090956_ee318b14c3a45e22ca194e9c72004e11a6d687ed_newest/unified/aarch64/hyper_parallel-1.2.0.dev0-cp312-cp312-linux_aarch64.whl" },
+    { name = "antlr4-python3-runtime", path = ".artifacts/antlr4_python3_runtime-4.9.3-py3-none-any.whl" },
+    { name = "hyper-parallel", path = ".artifacts/hyper_parallel-1.2.0+g5d16466e-cp312-cp312-linux_aarch64.whl" },
+    { name = "omegaconf", path = ".artifacts/omegaconf-2.3.1-py3-none-any.whl" },
     { name = "pandas", specifier = ">=2" },
     { name = "pyarrow", specifier = ">=14" },
     { name = "pyyaml", specifier = ">=6" },
@@ -1747,6 +1779,25 @@ wheels = [
     { url = "https://repo.huaweicloud.com/repository/pypi/packages/09/bf/2b1aaf8f525f2923ff6cfcf134ae5e750e279ac65ebf386c75a0cf6da06a/numpy-1.26.4-cp311-cp311-musllinux_1_1_aarch64.whl", hash = "sha256:96ff0b2ad353d8f990b63294c8986f1ec3cb19d749234014f4e7eb0112ceba5a" },
     { url = "https://repo.huaweicloud.com/repository/pypi/packages/79/f8/97f10e6755e2a7d027ca783f63044d5b1bc1ae7acb12afe6a9b4286eac17/numpy-1.26.4-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:9fad7dcb1aac3c7f0584a5a8133e3a43eeb2fe127f47e3632d43d677c66c102b" },
     { url = "https://repo.huaweicloud.com/repository/pypi/packages/4c/0c/9c603826b6465e82591e05ca230dfc13376da512b25ccd0894709b054ed0/numpy-1.26.4-cp312-cp312-musllinux_1_1_aarch64.whl", hash = "sha256:ab47dbe5cc8210f55aa58e4805fe224dac469cde56b9f731a4c098b91917159a" },
+]
+
+[[package]]
+name = "omegaconf"
+version = "2.3.1"
+source = { path = ".artifacts/omegaconf-2.3.1-py3-none-any.whl" }
+dependencies = [
+    { name = "antlr4-python3-runtime" },
+    { name = "pyyaml" },
+]
+wheels = [
+    { filename = "omegaconf-2.3.1-py3-none-any.whl", hash = "sha256:3d701d14e9a8828f1edd28bb70b725908b34277cdd72cf7d6a83f94dadc6b6a0" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "antlr4-python3-runtime", specifier = "==4.9.*" },
+    { name = "dataclasses", marker = "python_full_version == '3.6.*'" },
+    { name = "pyyaml", specifier = ">=5.1.0" },
 ]
 
 [[package]]

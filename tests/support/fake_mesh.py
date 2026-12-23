@@ -46,6 +46,13 @@ class FakeSubMesh:
             return len(self.rank_list)
         return self.mesh_shape[self.mesh_dim_names.index(dim)]
 
+    def _unflatten(self, dim, shape, names):
+        """Split a CP axis into ring, KV and Ulysses submeshes without creating process groups."""
+        result = FakeSubMesh(self.device_type, shape, names, parent=self)
+        if result.size() != self.size(dim):
+            raise ValueError("Submesh factors must match the original axis")
+        return result
+
     def get_group(self, dim=None):
         """Record the group request and return a recorded stand-in handle."""
         handle = ("fake-group", dim, self.rank_list)

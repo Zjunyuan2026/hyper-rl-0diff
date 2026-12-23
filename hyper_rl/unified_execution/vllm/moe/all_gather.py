@@ -22,6 +22,9 @@ import torch
 import torch.distributed as dist
 from torch.nn import functional as F
 
+from hyper_parallel.components.ops import moe_token_unpermute
+from hyper_rl.unified_execution.ops.moe.routing import ExpertLayout
+
 
 def expert_source_ranks(owners: list[int], domain: list[int], tp_size: int, sp: bool,
                       rank: int) -> list[int]:
@@ -52,14 +55,14 @@ def _row_group(ranks, available):
     return dist.new_group(ranks, use_local_synchronization=True)
 
 
-class _ExpertWeights(NamedTuple):
+class InputMajorWeights(NamedTuple):
     """Native BF16 kernel interface, backed by HP's published local tensors."""
 
     w13_weight: torch.Tensor
     w2_weight: torch.Tensor
 
 
-class AscendFusedExpertsBackend(torch.nn.Module):
+class AllGather(torch.nn.Module):
     """Share EP communication resources and Ascend expert kernels across the worker's layers.
 
     The Qwen3 router is shared with training. Each call reads the active HP
@@ -79,11 +82,12 @@ class AscendFusedExpertsBackend(torch.nn.Module):
         hf = config.model_config.hf_text_config
         self.group = group
         size, rank = topology.ep_size, topology.ep_rank
-        self.local_count = hf.num_experts // size
-        self.first = rank * self.local_count
-        if self.local_count * size != hf.num_experts or self.group.rank() != rank:
-            raise ValueError("Native expert range differs from the published HP shard")
-
+        self.layout = ExpertLayout(hf.num_experts, hf.num_experts_per_tok, hf.hidden_size,
+                                   hf.moe_intermediate_size, size, rank)
+        self.layout.check_group(group)
+        self.limit = None
+        self.local_count = self.layout.local_count
+        self.first = self.layout.first
         owners = dist.get_process_group_ranks(self.group)
         sources = expert_source_ranks(owners, get_ep_group().ranks, topology.tp_size,
                                       topology.sequence_parallel, owners[rank])
@@ -115,6 +119,23 @@ class AscendFusedExpertsBackend(torch.nn.Module):
             moe_backend=config.kernel_config.moe_backend, max_num_tokens=config.scheduler_config.max_num_batched_tokens,
         )
         self.method = AscendUnquantizedFusedMoEMethod(self.config)
+
+    def forward(self, layer: InputMajorWeights, x: torch.Tensor, ids: torch.Tensor,
+                w: torch.Tensor, active: torch.Tensor | None) -> torch.Tensor:
+        """Gather source rows, execute local experts and weight slots in HP router order."""
+        if active is not None:
+            raise ValueError("AllGather uses the vLLM scheduler's source extents")
+        rows = x.size(0)
+        if not rows and self.source_group is None:
+            return torch.empty_like(x)
+        packed, counts, routes, inverse, bucket = self.token_dispatch(x, ids)
+        values = self.compute_experts(packed, counts, layer.w13_weight, layer.w2_weight)
+        slots = self.token_combine(values, routes, inverse, rows, bucket)
+        # An empty source still participates when its peers have tokens for this rank.
+        if not rows:
+            return slots.new_empty((0, x.size(1)))
+        inverse = torch.arange(ids.numel(), dtype=torch.int32, device=slots.device)
+        return moe_token_unpermute(slots.flatten(0, 1), inverse, w.contiguous())
 
     def _gather_source_rows(self, states, ids, context):
         """Collect distinct sources at the common physical row count used by vLLM."""
@@ -158,7 +179,7 @@ class AscendFusedExpertsBackend(torch.nn.Module):
         from vllm.forward_context import get_forward_context
         from vllm_ascend.device.device_op import DeviceOperator
 
-        ids = indices.int().contiguous()
+        ids = indices
         bucket = states.shape[0]
         if self.source_group is not None:
             states, ids, bucket = self._gather_source_rows(states, ids, get_forward_context())
@@ -179,7 +200,7 @@ class AscendFusedExpertsBackend(torch.nn.Module):
 
         inputs = MoEMlpComputeInput(
             hidden_states=packed, group_list=counts, group_list_type=1, activation=self.config.activation,
-            weights=MoEWeights(w1=gate_up, w2=down), layer=_ExpertWeights(gate_up, down),
+            weights=MoEWeights(w1=gate_up, w2=down), layer=InputMajorWeights(gate_up, down),
             quant=MoEQuantParams(), dynamic_scale=None, topk_scales=None, fusion=False,
         )
         values, _ = apply_moe_mlp(inputs, self.method)
@@ -188,7 +209,7 @@ class AscendFusedExpertsBackend(torch.nn.Module):
     def token_combine(self, values, ids, inverse, local_rows, bucket):
         """Restore [T,K,H] unweighted slots and return them to the ranks owning their token rows."""
         # Triton is optional until the accelerator backend executes.
-        from .restore_slots import restore_slots  # pylint: disable=import-outside-toplevel
+        from hyper_rl.unified_execution.ops.moe.restore_slots import restore_slots  # pylint: disable=C0415
 
         slots = restore_slots(values, ids, inverse, self.first, self.local_count)
 

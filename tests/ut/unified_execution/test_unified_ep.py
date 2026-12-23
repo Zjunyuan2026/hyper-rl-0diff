@@ -27,7 +27,7 @@ from hyper_rl.unified_execution.training.grouped_experts import bind_native_unpe
 from hyper_rl.unified_execution.vllm.moe.grouped_experts import (
     RolloutEPGroupedExperts, build_rollout_experts, register_expert_backend,
 )
-from hyper_rl.unified_execution.vllm.moe.fused_experts import AscendFusedExpertsBackend
+from hyper_rl.unified_execution.vllm.moe.all_gather import AllGather
 
 
 class TestUnifiedEP(unittest.TestCase):
@@ -107,13 +107,20 @@ class TestUnifiedEP(unittest.TestCase):
             routes = slots[inverse.long()].reshape(*weights.shape, -1)
             return (routes * weights.unsqueeze(-1)).sum(dim=1)
 
-        backend = Mock(local_count=2)
+        backend = AllGather.__new__(AllGather)
+        torch.nn.Module.__init__(backend)
+        backend.layout = SimpleNamespace(top_k=1, hidden_size=4)
+        backend.limit = None
+        backend.local_count = 2
+        backend.token_dispatch = Mock()
+        backend.compute_experts = Mock()
+        backend.token_combine = Mock()
         backend.token_dispatch.side_effect = lambda x, ids: (x, None, ids, None, len(x))
         backend.compute_experts.side_effect = compute
         backend.token_combine.side_effect = lambda x, *_: x.unsqueeze(1)
         with patch.dict("sys.modules", {"vllm.forward_context": context}), patch(
-            "hyper_rl.unified_execution.vllm.moe.grouped_experts.AscendFusedExpertsBackend", return_value=backend
-        ), patch("hyper_rl.unified_execution.vllm.moe.grouped_experts.moe_token_unpermute",
+            "hyper_rl.unified_execution.vllm.moe.grouped_experts.AllGather", return_value=backend
+        ), patch("hyper_rl.unified_execution.vllm.moe.all_gather.moe_token_unpermute",
                  side_effect=unpermute), torch.no_grad():
             mesh = Mock()
             for layer in layers:
@@ -131,7 +138,7 @@ class TestNativeExpertLayout(unittest.TestCase):
 
     def test_source_exchange_preserves_bits_and_pads_after_sp(self):
         """Source-row packets preserve integer IDs and zero padding on partial and empty ranks."""
-        native = Mock(spec=AscendFusedExpertsBackend)
+        native = Mock(spec=AllGather)
         native.common_source_rows = False
         native.dp_size, native.sp_size, native.source_count = 2, 2, 2
         native.source_group = object()
@@ -146,7 +153,7 @@ class TestNativeExpertLayout(unittest.TestCase):
 
         with patch("torch.distributed.all_gather_into_tensor", side_effect=gather):
             for rows in (2, 0):
-                values, routes, bucket = AscendFusedExpertsBackend._gather_source_rows(
+                values, routes, bucket = AllGather._gather_source_rows(
                     native, states[:rows], ids[:rows], context,
                 )
                 self.assertEqual(bucket, 3)

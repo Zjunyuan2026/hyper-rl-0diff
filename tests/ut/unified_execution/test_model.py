@@ -45,7 +45,7 @@ from hyper_rl.unified_execution.vllm.model_builder import build_inference_model,
 from hyper_rl.unified_execution.models.structure import capture_training_structure, training_sequence_multiple
 from hyper_rl.unified_execution.vllm.attention.paged_attention import paged_attention_forward
 from hyper_rl.unified_execution.vllm.attention.grouped_query_attention import project_qkv_with_fused_rope
-from hyper_rl.unified_execution.vllm.qwen3 import Qwen3RolloutModel
+from hyper_rl.unified_execution.models.qwen3.rollout import Qwen3RolloutModel
 from hyper_rl.unified_execution.vllm.parallel_context import InferenceParallelContext, build_parallel_context
 from hyper_rl.weight_sync.vllm_worker import _rollout_worker_topology
 from hyper_rl.workers.actor import Actor
@@ -130,7 +130,7 @@ class TestUnifiedModel(unittest.TestCase):
             additional_config={}, quant_config=None,
         )
         with patch("hyper_rl.unified_execution.vllm.parallel_context.dist.is_initialized", return_value=False), \
-                patch("hyper_rl.unified_execution.vllm.qwen3.install_paged_attention", side_effect=install):
+                patch("hyper_rl.unified_execution.models.qwen3.rollout.install_paged_attention", side_effect=install):
             wrapper = Qwen3RolloutModel(vllm_config=config)
         wrapper.load_weights(self.reference.state_dict().items())
         return wrapper
@@ -237,7 +237,7 @@ class TestPikModel(unittest.TestCase):
         def local_pik(k, n, *, plan, **kwargs):
             return SimpleNamespace(plan=plan, global_k=k, output_features=n, world_size=1, sequence_parallel=False)
 
-        worker = "hyper_rl.unified_execution.vllm.qwen3"
+        worker = "hyper_rl.unified_execution.models.qwen3.rollout"
         # This CPU-only worker has no vLLM groups, even if earlier UTs initialized Gloo.
         with patch("hyper_parallel.models._transformers.auto_model._current_device",
                    return_value=torch.device("cpu")), \

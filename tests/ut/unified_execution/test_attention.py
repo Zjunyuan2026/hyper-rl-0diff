@@ -74,9 +74,9 @@ class TestUnifiedAttention(unittest.TestCase):
             flash_attn_varlen_func=Mock(side_effect=_reference_varlen),
             get_scheduler_metadata=Mock(return_value=torch.empty(16, dtype=torch.int32)),
         )
-        provider_patch = patch("hyper_rl.unified_execution.modules.flash_attention_v4._provider",
+        provider_patch = patch("hyper_rl.unified_execution.ops.attention.flash_attention_v4._provider",
                                return_value=self.provider)
-        device_patch = patch("hyper_rl.unified_execution.modules.flash_attention_v4._validate_device")
+        device_patch = patch("hyper_rl.unified_execution.ops.attention.flash_attention_v4._validate_device")
         provider_patch.start()
         device_patch.start()
         self.addCleanup(provider_patch.stop)
@@ -148,9 +148,10 @@ class TestUnifiedAttention(unittest.TestCase):
         )
 
         config = Qwen3Config(hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8)
-        attention = CPGroupedQueryAttentionModule(config=config, ulysses_degree=1)
+        attention = CPGroupedQueryAttentionModule(config=config)
         attention.query_context = SimpleNamespace(rank=1)
-        attention.all_gather_degree = 2
+        attention.ulysses_cp_size = 1
+        attention.kv_cp_size = 2
         attention.attention_interface = gqa_v4_forward
         mask = torch.tensor([[True, True, True, False, True, True, True, False, True, False, True, True]])
         states = [torch.randn(1, 12, heads, 8, dtype=torch.bfloat16) for heads in (4, 2, 2)]

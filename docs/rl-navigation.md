@@ -30,7 +30,7 @@ Paths are relative to ``; `tests/ut/` is relative to the repository root.
 | Dense Qwen3 PIK | `examples/consistency/configs/qwen3_4b_rl.yaml`；两端共用 plan_overrides | `unified_execution/modules/row_parallel_linear.py`、`execution_plan.py`；HP 参数切分与 PIK 固定规约/SP 输出 | `tests/ut/unified_execution/test_model.py`、`examples/consistency/scripts/run_qwen3_moe_consistency_docker.sh`；详见 Unified Execution README |
 | Qwen3-MoE 普通行 PIK | `examples/consistency/configs/qwen3_moe_4l_rl.yaml` | 复用 `modules/grouped_query_attention.py` / `modules/row_parallel_linear.py`；仅 attention o_proj，专家内部无 PIK/ETP | `tests/ut/unified_execution/test_model.py`、`tests/st/test_unified_execution.py`、两步 RL 示例；详见 Unified Execution README |
 | 替换组合的梯度验收 | 同前向原生 VJP、局部参考与真实更新；CP 另有逐参数对照，PP/ETP 未接入 | `modules/row_parallel_linear.py` 保留非 SP 的原生 dY SUM；独立 PIK 合同不变 | `tests/st/_context_parallel_model.py` |
-| 共享 V4 attention | `consistency.attention_backend: flash_attention_npu_v4`；`native` 使用原生 eager Attention | `hyper_rl/unified_execution/modules/flash_attention_v4.py` 数值调用；`hyper_rl/unified_execution/training/grouped_query_attention.py` mask/梯度接入；`hyper_rl/unified_execution/vllm/attention/backend_v4.py` paged KV/图元数据 | `tests/ut/unified_execution/test_attention.py`、`tests/ut/unified_execution/test_attention_backend.py`、`tests/st/test_unified_execution.py` |
+| 共享 V4 attention | `consistency.attention_backend: flash_attention_npu_v4`；`native` 使用原生 eager Attention | `hyper_rl/unified_execution/ops/attention/flash_attention_v4.py` 数值调用；`hyper_rl/unified_execution/training/grouped_query_attention.py` mask/梯度接入；`hyper_rl/unified_execution/vllm/attention/backend_v4.py` paged KV/图元数据 | `tests/ut/unified_execution/test_attention.py`、`tests/ut/unified_execution/test_attention_backend.py`、`tests/st/test_unified_execution.py` |
 
 Device-test entry points reside in `tests/st/`; allocate devices following the [system test instructions](../README.md#system-tests) before running them.
 See the [runtime architecture](../docs/architecture.md) and [native-vLLM contract](../docs/vllm_rollout.md).
@@ -57,7 +57,7 @@ For the implemented role-specific EP paths, see the
 
 - The Actor plan selects the HP `GroupedExperts` module family.
 - [Training MoE](https://github.com/mindspore-ai/hyper-parallel/blob/cb2dabb516bcbbb8a46a6abf62f29cd1f0b3f08d/hyper_parallel/components/modules/moe/grouped_experts/grouped_experts.py) applies native token unpermute after HP returns the expert slots.
-  [Native rollout experts](../hyper_rl/unified_execution/vllm/moe/fused_experts.py) run native routing
+  [Native rollout experts](../hyper_rl/unified_execution/vllm/moe/all_gather.py) run native routing
   and GEMMs, then return unweighted expert slots to their source rows for ordered combination.
   [Graph registration](../hyper_rl/unified_execution/vllm/moe/grouped_experts.py) registers the shared EP backend and passes each layer’s published weights as graph inputs.
 - Checks include the [role contract](../tests/ut/unified_execution/test_unified_ep.py),

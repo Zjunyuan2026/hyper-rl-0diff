@@ -1,0 +1,22 @@
+diff --git a/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp b/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
+index af4875a3..14d27e83 100644
+--- a/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
++++ b/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
+@@ -430,9 +430,14 @@ bool SparseFlashMlaMetadataCpuKernel::ParamsInit()
+     if (hasCmpKv_ && cmpTopK_ != 0) {
+         isSparseCmpKv_ = true;
+     }
+-    if (isBatchConsistency_) {
+-        supportFd_ = true;
+-    }
++    // Arch22 CSA writes the final output directly (FLASH_DECODE=0). Keep
++    // both banks of each training row on one core, even at Level 3.
++    const bool keepCsaRow = validSocVersion == ValidSocVersion::ASCEND910 &&
++        layoutQ_ == layoutKv_ && (layoutQ_ == "BSND" || layoutQ_ == "TND") &&
++        hasOriKv_ && !isSparseOriKv_ && isSparseCmpKv_ && (cmpRatio_ == 1 || cmpRatio_ == 2) &&
++        oriMaskMode_ == 4 && cmpMaskMode_ == 3 && oriWinLeft_ == 127 && oriWinRight_ == 0 &&
++        cmpTopK_ > 0 && cmpTopK_ <= 512 && headDim_ == 512;
++    supportFd_ = isBatchConsistency_ && !keepCsaRow;
+     if (validSocVersion == ValidSocVersion::ASCEND910) {
+         if (isSparseOriKv_ && !isSparseCmpKv_) {
+             mBaseSize_ = groupSize_;

@@ -1,0 +1,16 @@
+--- a/csrc/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
++++ b/csrc/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
+@@ -431,6 +431,13 @@
+     if (hasCmpKv_ && cmpTopK_ != 0) {
+         isSparseCmpKv_ = true;
+     }
++    // arch22 CSA uses FLASH_DECODE=0. Keep the sliding window and compressed
++    // keys on the same core until the kernel implements a split-row reduction.
++    if (validSocVersion == ValidSocVersion::ASCEND910 && layoutQ_ == "TND" && layoutKv_ == "PA_BBND" &&
++        hasOriKv_ && !isSparseOriKv_ && isSparseCmpKv_ && (cmpRatio_ == 1 || cmpRatio_ == 2) &&
++        oriMaskMode_ == 4 && cmpMaskMode_ == 3 && cmpTopK_ == 512 && headDim_ == 512) {
++        isBatchConsistency_ = false;
++    }
+     if (isBatchConsistency_) {
+         supportFd_ = true;
+     }

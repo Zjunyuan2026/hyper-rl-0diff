@@ -22,6 +22,8 @@ from typing import Any
 
 import torch
 from torch import nn
+from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
+from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
 
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
@@ -53,7 +55,7 @@ def optimize_rollout_projections(model: nn.Module) -> None:
         if isinstance(module, PikLinear):
             module.compute_projection = pik_linear_inference
         elif isinstance(module, GroupedQueryAttentionModule):
-            bind_qk_norm_rope(module)
+            bind_qk_norm_rope(module, (Qwen3RMSNorm.forward, Qwen3MoeRMSNorm.forward))
 
 
 class Qwen3RolloutModel(nn.Module):

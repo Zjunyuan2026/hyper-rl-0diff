@@ -15,9 +15,10 @@
 """Model descriptions composed with the shared HP/vLLM execution components."""
 
 from hyper_rl.unified_execution.models.registry import (
+    ModelFamily,
     get_model_family,
     model_families,
     resolve_runtime_symbol,
 )
 
-__all__ = ["get_model_family", "model_families", "resolve_runtime_symbol"]
+__all__ = ["ModelFamily", "get_model_family", "model_families", "resolve_runtime_symbol"]

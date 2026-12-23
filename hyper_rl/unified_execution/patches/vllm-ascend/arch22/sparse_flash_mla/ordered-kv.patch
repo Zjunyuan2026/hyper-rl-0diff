@@ -1,0 +1,51 @@
+--- a/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_csa_block_vector.h
++++ b/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_csa_block_vector.h
+@@ -602,10 +602,9 @@
+         return;
+     }
+ 
+-    int64_t keySrcStride = 0;
+-    keySrcStride = ((keyOffset1 > keyOffset2 ? (keyOffset1 - keyOffset2) : (keyOffset2 - keyOffset1)) -
+-                    constInfo.sparseBlockSize * constInfo.headDim) *
+-                   sizeof(KV_T);
++    // A strided copy reads ascending addresses. Reversed pages need the ordered single-row path.
++    const int64_t rowSize = static_cast<int64_t>(constInfo.sparseBlockSize) * constInfo.headDim;
++    const int64_t keySrcStride = (keyOffset2 - keyOffset1 - rowSize) * static_cast<int64_t>(sizeof(KV_T));
+     if (unlikely(keySrcStride >= INT32_MAX || keySrcStride < 0 || realS2Idx1 + constInfo.sparseBlockSize >= s2IdLimit ||
+                  realS2Idx2 + constInfo.sparseBlockSize >= s2IdLimit)) {
+         // stride溢出、stride为负数、s2超长等异常场景，还原成2条搬运指令
+@@ -621,9 +620,6 @@
+         DataCopyPadExtParams<KV_T> padParams{false, 0, 0, 0};
+ 
+         int64_t startGmOffset = keyOffset1 > -1 ? keyOffset1 : keyOffset2;
+-        if (keyOffset2 > -1 && keyOffset2 < keyOffset1) {
+-            startGmOffset = keyOffset2;
+-        }
+         DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * INPUT2_BUFFER_OFFSET / sizeof(KV_T) +
+                               (mte2Size - mte3Size) * constInfo.headDim],
+                     cmpKvGm_[startGmOffset], intriParams, padParams);
+--- a/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_block_vector.h
++++ b/csrc/attention/sparse_flash_mla/op_kernel/arch22/sparse_flash_mla_swa_block_vector.h
+@@ -309,9 +309,9 @@
+         return;
+     }
+ 
+-    int64_t keySrcStride = ((keyOffset1 > keyOffset2 ? (keyOffset1 - keyOffset2) : (keyOffset2 - keyOffset1)) -
+-                            constInfo.sparseBlockSize * constInfo.headDim) *
+-                           static_cast<int64_t>(sizeof(KV_T));
++    // A strided copy reads ascending addresses. Reversed pages need the ordered single-row path.
++    const int64_t rowSize = static_cast<int64_t>(constInfo.sparseBlockSize) * constInfo.headDim;
++    const int64_t keySrcStride = (keyOffset2 - keyOffset1 - rowSize) * static_cast<int64_t>(sizeof(KV_T));
+     if (unlikely(keySrcStride >= INT32_MAX || keySrcStride < 0 || keyOffset1 < 0 || keyOffset2 < 0)) {
+         CopyInSingleOriSparseRow(mte2Size, mte3Size, mergeMte3Idx, logicalIdx0, runInfo);
+         CopyInSingleOriSparseRow(mte2Size, mte3Size, mergeMte3Idx, logicalIdx1, runInfo);
+@@ -323,9 +323,6 @@
+         intriParams.srcStride = keySrcStride;
+         DataCopyPadExtParams<KV_T> padParams{false, 0, 0, 0};
+         int64_t startGmOffset = keyOffset1 > -1 ? keyOffset1 : keyOffset2;
+-        if (keyOffset2 > -1 && keyOffset2 < keyOffset1) {
+-            startGmOffset = keyOffset2;
+-        }
+         DataCopyPad(kvMergUb_[mergeMte3Idx % 2 * INPUT1_BUFFER_OFFSET / sizeof(KV_T) +
+                               (mte2Size - mte3Size) * constInfo.headDim],
+                     oriKvGm_[startGmOffset], intriParams, padParams);

@@ -1,0 +1,48 @@
+diff --git a/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.cpp b/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.cpp
+index 36cb0359..2f305eb4 100644
+--- a/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.cpp
++++ b/attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.cpp
+@@ -2272,7 +2272,13 @@ void SparseFlashMlaTiling::SplitBalanced(SMLATilingInfo *tilingInfo)
+                          tilingInfo->gSize :
+                          (256 / tilingInfo->gSize) * tilingInfo->gSize; // 256：DAV_2201架构下的基础计算块大小
+         // DSpark ori_sparse_indices are per query token; keep one S1 row per M block.
+-        if (tilingInfo->hasOriSparseIndices && tilingInfo->perfMode == SMLATemplateMode::SWA_TEMPLATE_MODE) {
++        // Match the single-query SWA plan in the Arch22 metadata kernel.
++        const bool singleSwa = tilingInfo->batchConsistency && tilingInfo->qLayout == tilingInfo->kvLayout &&
++            (tilingInfo->qLayout == SMLALayout::BSND || tilingInfo->qLayout == SMLALayout::TND) &&
++            tilingInfo->oriMaskMode == 4 && tilingInfo->oriWinLeft == 127 && tilingInfo->oriWinRight == 0 &&
++            tilingInfo->qHeadDim == 512;
++        if ((singleSwa || tilingInfo->hasOriSparseIndices) &&
++            tilingInfo->perfMode == SMLATemplateMode::SWA_TEMPLATE_MODE) {
+             mBaseSize_ = tilingInfo->gSize;
+         }
+     }
+diff --git a/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp b/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
+index af4875a3..6fc0a684 100644
+--- a/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
++++ b/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
+@@ -430,11 +430,20 @@ bool SparseFlashMlaMetadataCpuKernel::ParamsInit()
+     if (hasCmpKv_ && cmpTopK_ != 0) {
+         isSparseCmpKv_ = true;
+     }
+-    if (isBatchConsistency_) {
+-        supportFd_ = true;
+-    }
++    // Arch22 CSA writes the final output directly (FLASH_DECODE=0). Keep
++    // both banks of each training row on one core, even at Level 3.
++    const bool keepCsaRow = validSocVersion == ValidSocVersion::ASCEND910 &&
++        layoutQ_ == layoutKv_ && (layoutQ_ == "BSND" || layoutQ_ == "TND") &&
++        hasOriKv_ && !isSparseOriKv_ && isSparseCmpKv_ && (cmpRatio_ == 1 || cmpRatio_ == 2) &&
++        oriMaskMode_ == 4 && cmpMaskMode_ == 3 && oriWinLeft_ == 127 && oriWinRight_ == 0 &&
++        cmpTopK_ > 0 && cmpTopK_ <= 512 && headDim_ == 512;
++    supportFd_ = isBatchConsistency_ && !keepCsaRow;
+     if (validSocVersion == ValidSocVersion::ASCEND910) {
+-        if (isSparseOriKv_ && !isSparseCmpKv_) {
++        // Align the implicit 128-token window with one query at a time.
++        const bool singleSwa = isBatchConsistency_ && layoutQ_ == layoutKv_ &&
++            (layoutQ_ == "BSND" || layoutQ_ == "TND") && hasOriKv_ && !hasCmpKv_ &&
++            !isSparseOriKv_ && oriMaskMode_ == 4 && oriWinLeft_ == 127 && oriWinRight_ == 0 && headDim_ == 512;
++        if (singleSwa || (isSparseOriKv_ && !isSparseCmpKv_)) {
+             mBaseSize_ = groupSize_;
+         } else {
+             mBaseSize_ = isSparseCmpKv_ ? groupSize_ : (256U / groupSize_) * groupSize_;

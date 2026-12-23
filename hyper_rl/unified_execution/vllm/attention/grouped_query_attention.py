@@ -17,8 +17,6 @@
 from types import MethodType
 
 import torch
-from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
-from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
 
 from hyper_parallel.components.checkpoint.load_groups import local_target_tensor
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
@@ -26,9 +24,8 @@ from hyper_parallel.components.modules.attention.grouped_query_attention.grouped
 )
 
 
-def bind_qk_norm_rope(attention: GroupedQueryAttentionModule) -> None:
+def bind_qk_norm_rope(attention: GroupedQueryAttentionModule, norm_forwards: tuple) -> None:
     """Fuse the ordinary grouped projection after HP has sharded its parameters."""
-    norm_forwards = (Qwen3RMSNorm.forward, Qwen3MoeRMSNorm.forward)
     # Subclasses and hooked norms must retain their own projection semantics.
     # pylint: disable=unidiomatic-typecheck,protected-access
     if (type(attention) is GroupedQueryAttentionModule and attention.fuse_qkv
@@ -54,7 +51,7 @@ def project_qkv_with_fused_rope(self, hidden_states, positions):
         return GroupedQueryAttentionModule.project_qkv(self, hidden_states, positions)
 
     # Triton is needed only when an accelerator executes the fused layout.
-    from hyper_rl.unified_execution.vllm.attention.qk_norm_rope import qk_norm_rope  # pylint: disable=C0415
+    from hyper_rl.unified_execution.ops.attention.qk_norm_rope import qk_norm_rope  # pylint: disable=C0415
 
     batch, rows, _ = hidden_states.shape
     packed = self.linear_qkv(hidden_states).flatten(0, 1)
