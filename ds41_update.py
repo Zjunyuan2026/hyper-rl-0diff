@@ -28,7 +28,7 @@ def buckets(model, limit=16 * 1024 * 1024):
         if param.requires_grad:
             if not param.is_contiguous():
                 raise ValueError(f"Expected contiguous parameter {name}")
-            key = (".mlp.experts." in name, param.dtype)
+            key = (".mlp.experts." in "." + name, param.dtype)
             groups.setdefault(key, []).append((name, param))
     for (expert, _), items in groups.items():
         batch, used = [], 0
