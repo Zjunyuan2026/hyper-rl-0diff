@@ -74,7 +74,8 @@ def run(path, rank, device, expected, world, ep, pair):
     opt = ShardedAdam(actor, pair, world_group=world)
     tok, entries = short_data(meta)
     dist.barrier(group=world)
-    status("starting_vllm", allocated_gib=torch.npu.memory_allocated() / 2**30)
+    actor_bytes = torch.npu.memory_allocated()
+    status("starting_vllm", allocated_gib=actor_bytes / 2**30)
     engine = Engine(json.loads((meta / "config.json").read_bytes()), WIDTH,
                     lambda: load(*model_args, empty_replica=True), actor, rank)
     reports = []
@@ -110,7 +111,12 @@ def run(path, rank, device, expected, world, ep, pair):
         advantage = ((rewards - mean) / (std + 1e-6)).flatten()[rank].item()
         engine.release()
         dist.barrier(group=world)
-        status("vllm_released", allocated_gib=torch.npu.memory_allocated() / 2**30)
+        allocated = torch.npu.memory_allocated()
+        retained = torch.tensor([allocated - actor_bytes], device=device, dtype=torch.int64)
+        dist.all_reduce(retained, op=dist.ReduceOp.MAX, group=world)
+        status("vllm_released", allocated_gib=allocated / 2**30, max_extra_gib=retained.item() / 2**30)
+        if retained.item() > 6 * 2**30:
+            raise RuntimeError("vLLM still holds too much memory for HP backward")
         tokens = torch.full((1, WIDTH), 2, dtype=torch.long)
         tokens[0, :len(prompt)+n] = torch.tensor(prompt + ids)
         actor.train()

@@ -117,7 +117,15 @@ class FlashWorker(nn.Module):
         return len(src)
 
 
+@torch.no_grad()
 def _drop(worker):
+    """Retire the inference-only storage even when a runtime still references a submodule."""
+    if worker.hp is None:
+        raise RuntimeError("No replica to release")
+    for param in worker.hp.parameters():
+        if param.requires_grad:
+            raise RuntimeError("Cannot retire a trainable parameter")
+        param.data = param.new_empty(0)
     worker.hp = None
     worker.tokens = None
     return worker.version
@@ -158,6 +166,7 @@ class Engine:
         return counts[0]
 
     def release(self):
+        torch.npu.synchronize()
         if self.llm.apply_model(_drop) != [self.version]:
             raise RuntimeError("vLLM release failed")
         import gc
