@@ -16,12 +16,23 @@
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
-from scripts.ds41_audit import audit_step
+from scripts.ds41_audit import audit_step, verify_response
 
 
 class TestAudit(unittest.TestCase):
+    def test_reward(self):
+        table = dict(question=["Find the sum"], answer=["#### 1250"])
+        tokenizer = SimpleNamespace(encode=lambda text, **kw: SimpleNamespace(ids=[8, 10]),
+                                    decode=lambda ids, **kw: "#### 1,250" if ids == [30, 1] else "#### 2")
+        record = dict(row=0, tokens=[0, 8, 10, 30, 1], prompt_length=3, reward=1)
+        verify_response(record, table, tokenizer)
+        for tokens in ([0, 7, 10, 30, 1], [0, 8, 10, 31, 1]):
+            with self.assertRaises(ValueError):
+                verify_response(dict(record, tokens=tokens), table, tokenizer)
+
     def test_records(self):
         report = dict(version=1, norm=1, changed_dense=1, changed_expert=1, changed_first_action=1,
                       tokens=4, correct=1, mixed_groups=1, bitdiff=0, clip=1)

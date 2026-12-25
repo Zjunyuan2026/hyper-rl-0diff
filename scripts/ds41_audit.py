@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 import struct
 
@@ -26,7 +27,26 @@ def check(condition, message):
         raise ValueError(message)
 
 
-def audit_step(folder, report, step, world=256, group=8):
+def verify_response(record, table, tokenizer):
+    """Recover the exact question and score the response again without reading a saved answer string."""
+    row = record["row"]
+    check(0 <= row < len(table["question"]), "Invalid GSM8K row")
+    question = table["question"][row].strip()
+    prompt = question + '\nSolve step by step. End with "#### NUMBER" on its own line.'
+    expected = [0] + tokenizer.encode("<｜User｜>" + prompt + "<｜Assistant｜>", add_special_tokens=False).ids
+    prefix = record["prompt_length"]
+    check(record["tokens"][:prefix] == expected, f"GSM8K prompt mismatch at row {row}")
+    answer = tokenizer.decode(record["tokens"][prefix:], skip_special_tokens=True)
+
+    def final(text):
+        numbers = re.findall(r"#### (-?[0-9.,]+)", text[-300:])
+        return numbers[-1].replace(",", "") if numbers else None
+
+    truth = final(table["answer"][row])
+    check(truth is not None and int(truth == final(answer)) == record["reward"], f"GSM8K reward mismatch at row {row}")
+
+
+def audit_step(folder, report, step, world=256, group=8, inputs=None):
     """Recompute exact FP32 equality from the two independent serialized log probabilities."""
     check(report["version"] == step, "Version order")
     for field in ("norm", "changed_dense", "changed_expert", "changed_first_action"):
@@ -51,6 +71,8 @@ def audit_step(folder, report, step, world=256, group=8):
                 check(math.isfinite(x) and math.isfinite(y) and x <= 0 and y <= 0
                       and struct.pack("<f", x) == struct.pack("<f", y), f"{label} action {index}")
             check(record["reward"] in (0, 1), label + " invalid reward")
+            if inputs is not None:
+                verify_response(record, *inputs)
             total += len(a)
             correct += record["reward"]
             batch.append(record)
@@ -69,18 +91,28 @@ def audit_step(folder, report, step, world=256, group=8):
     return prompts
 
 
-def audit(folder):
+def audit(folder, meta=None):
+    inputs = None
+    if meta is not None:
+        import pyarrow.parquet as pq
+        from tokenizers import Tokenizer
+
+        inputs = (pq.read_table(meta / "train.parquet", columns=["question", "answer"]).to_pydict(),
+                  Tokenizer.from_file(str(meta / "tokenizer.json")))
     check((folder / "pass").is_file(), "Cluster did not report completion")
     for rank in range(256):
         check((folder / f"rank-{rank}.ok").is_file(), f"Missing rank {rank}")
     reports = json.loads((folder / "steps.json").read_bytes())
     check(len(reports) == 2, "Expected exactly two updates")
-    first, second = [audit_step(folder, report, step) for step, report in enumerate(reports, 1)]
+    first, second = [audit_step(folder, report, step, inputs=inputs) for step, report in enumerate(reports, 1)]
     check(first.isdisjoint(second), "Prompts repeated across updates")
+    if inputs is not None:
+        print("PASS 64 GSM8K prompts and 512 recomputed rewards")
     print("PASS HP two-step action and update records")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
-    audit(parser.parse_args().folder)
+    parser.add_argument("--meta", type=Path, help="Verify prompts and rewards with PyArrow and tokenizers")
+    audit(**vars(parser.parse_args()))
