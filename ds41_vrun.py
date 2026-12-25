@@ -110,4 +110,9 @@ def probe(rank, device, expected, world, ep, pair):
 
 
 if __name__ == "__main__":
-    probe(*initialize())
+    if len(sys.argv) == 1:
+        probe(*initialize())
+    else:
+        topology = initialize()
+        from ds41_vtrain import run
+        run(Path(sys.argv[1]), *topology)

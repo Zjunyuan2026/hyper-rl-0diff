@@ -126,7 +126,7 @@ class FrozenRows:
         return torch.frombuffer(bytearray(data), dtype=torch.bfloat16).reshape(*ids.shape, 256).to(ids.device)
 
 
-def load(model_root: Path, metadata: Path, folder: Path, group, device, backends):
+def load(model_root: Path, metadata: Path, folder: Path, group, device, backends, *, empty_replica=False):
     """Read BF16 expert slices directly into their owners. Preserve FP32 routing and mHC parameters."""
     import torch
     import torch.distributed as dist
@@ -150,6 +150,13 @@ def load(model_root: Path, metadata: Path, folder: Path, group, device, backends
     model.to_empty(device=device)
     rebuild_materialized_state(model, MaterializationContext(reason="checkpoint_load", device=device))
     model.to(dtype=torch.bfloat16)
+    if empty_replica:
+        for name, param in model.named_parameters():
+            if name in mapping and source.headers[mapping[name]]["dtype"] == "F32" and param.dtype != torch.float32:
+                param.data = torch.empty_like(param, dtype=torch.float32)
+        source.close()
+        guard_backends(model, backends, device)
+        return model
     count = 384 // dist.get_world_size(group)
     signature = hashlib.sha256()
     with torch.no_grad():
@@ -183,8 +190,8 @@ def load(model_root: Path, metadata: Path, folder: Path, group, device, backends
     if set(model.state_dict()) != set(dict(model.named_parameters())):
         raise RuntimeError("Unexpected persistent buffers in checkpoint layout")
     guard_backends(model, backends, device)
-    print("Loaded full 40 layers EP rank", rank, "sample digest", signature.hexdigest(),
-          "allocated GiB", round(torch.npu.memory_allocated() / 2**30, 2), flush=True)
+    print(f"Loaded full 40 layers EP rank {rank} sample digest {signature.hexdigest()} "
+          f"allocated GiB {torch.npu.memory_allocated() / 2**30:.2f}", flush=True)
     return model
 
 

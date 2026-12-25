@@ -80,8 +80,9 @@ def _reduce(batch, group, world):
 class ShardedAdam:
     """FP32 master and moments on CPU. Each reduction shard is owned and updated exactly once."""
 
-    def __init__(self, model, replica_group, lr=1e-6, limit=16 * 1024 * 1024):
+    def __init__(self, model, replica_group, lr=1e-6, limit=16 * 1024 * 1024, *, world_group=None):
         self.parts = list(buckets(model, limit))
+        self.world = world_group if world_group is not None else dist.group.WORLD
         self.replica_group = replica_group
         self.lr = lr
         self.state = {}
@@ -90,11 +91,11 @@ class ShardedAdam:
 
     @torch.no_grad()
     def step(self) -> dict:
-        world = dist.get_world_size()
+        world = dist.get_world_size(self.world)
         grads = []
         norms = [0.0, 0.0]
         for i, (expert, batch) in enumerate(self.parts):
-            group = self.replica_group if expert else dist.group.WORLD
+            group = self.replica_group if expert else self.world
             weights, grad, decay = _reduce(batch, group, world)
             if i not in self.state:
                 self.state[i] = (weights, torch.zeros_like(weights), torch.zeros_like(weights))
@@ -103,7 +104,7 @@ class ShardedAdam:
             grads.append((grad, decay))
             norms[int(expert)] += grad.norm().item() ** 2
         total = torch.tensor(norms, dtype=torch.float32, device=self.device)
-        dist.all_reduce(total)
+        dist.all_reduce(total, group=self.world)
         dense, routed = total.tolist()
         norm = math.sqrt(dense + routed)
         if not math.isfinite(norm) or min(dense, routed) <= 0:
@@ -112,7 +113,7 @@ class ShardedAdam:
         step = self.version + 1
         changed = [0, 0]
         for i, (expert, batch) in enumerate(self.parts):
-            group = self.replica_group if expert else dist.group.WORLD
+            group = self.replica_group if expert else self.world
             p = batch[0][1]
             master, first, second = self.state[i]
             grad, decay = grads[i]
@@ -135,7 +136,7 @@ class ShardedAdam:
                 target.view(-1)[start:start + length].copy_(merged[offset:offset + length])
                 offset += length
         counts = torch.tensor(changed, dtype=torch.int64, device=self.device)
-        dist.all_reduce(counts)
+        dist.all_reduce(counts, group=self.world)
         if min(counts.tolist()) <= 0:
             raise RuntimeError("No active parameter changes in dense or expert storage")
         self.version = step

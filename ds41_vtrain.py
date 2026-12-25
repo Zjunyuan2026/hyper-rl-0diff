@@ -1,0 +1,172 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Full Flash training with standalone vLLM sampling and explicit shard updates."""
+import gc
+import json
+import random
+
+import torch
+import torch.distributed as dist
+
+from ds41_storage import load
+from ds41_train import offload
+from ds41_update import ShardedAdam
+from ds41_vengine import Engine
+from hyper_rl.algorithm.reward import extract_answer
+
+WIDTH = 128
+LIMIT = 12
+
+
+def short_data(meta):
+    from tokenizers import Tokenizer
+    import pyarrow.parquet as pq
+
+    tok = Tokenizer.from_file(str(meta / "tokenizer.json"))
+    data = pq.read_table(meta / "train.parquet", columns=["question", "answer"]).to_pydict()
+    rows = list(range(len(data["question"])))
+    random.Random(41).shuffle(rows)
+    entries = []
+    for row in rows:
+        text = data["question"][row].strip() + '\nReturn only the final numeric answer formatted as "#### NUMBER".'
+        prompt = [0] + tok.encode("<｜User｜>" + text + "<｜Assistant｜>", add_special_tokens=False).ids
+        target = extract_answer(data["answer"][row])
+        if len(prompt) <= WIDTH - LIMIT and target is not None:
+            entries.append((row, prompt, target))
+        if len(entries) == 128:
+            return tok, entries
+    raise ValueError("Not enough GSM8K questions")
+
+
+def run(path, rank, device, expected, world, ep, pair):
+    from pathlib import Path
+    from hyper_rl.unified_execution.batch_invariant import verify_batch_invariant
+
+    def status(event, **values):
+        if not rank:
+            print("FLASH", event, json.dumps(values, allow_nan=False), flush=True)
+
+    def reduce(values):
+        stats = torch.tensor(values, dtype=torch.int32, device=device)
+        dist.all_reduce(stats, group=world)
+        return stats.tolist()
+
+    spec = json.loads(path.read_bytes())
+    if not spec.get("vllm") or world.size() != 256 or ep.size() != 128 or pair.size() != 2:
+        raise RuntimeError("Require 256 ranks and independent vLLM")
+    output = path.parent
+    meta = Path(spec["metadata"])
+    model_args = (Path(spec["model"]), meta, Path(spec["stage"]), ep, device, expected)
+    status("loading", world=256, ep=128, engine="vllm")
+    actor = load(*model_args)
+    opt = ShardedAdam(actor, pair, world_group=world)
+    tok, entries = short_data(meta)
+    dist.barrier(group=world)
+    status("starting_vllm", allocated_gib=torch.npu.memory_allocated() / 2**30)
+    engine = Engine(json.loads((meta / "config.json").read_bytes()), WIDTH,
+                    lambda: load(*model_args, empty_replica=True), actor, rank)
+    reports = []
+    dist.barrier(group=world)
+    status("published", version=0, tensors=len(actor.state_dict()), ranks=256)
+    for trial in range(4):
+        version = opt.version
+        if version == 2:
+            break
+        if engine.version != version:
+            raise RuntimeError("Stale vLLM version")
+        verify_batch_invariant({})
+        row, prompt, target = entries[trial * 32 + rank // 8]
+        status("vllm_rollout", version=version, trial=trial, actions=LIMIT)
+        seed = 82000 + trial * 256 + rank
+        ids, saved = engine.generate(prompt, LIMIT, seed)
+        # All EP peers execute exactly LIMIT calls. The first EOS ends the scored trajectory.
+        n = ids.index(1) + 1 if 1 in ids else LIMIT
+        ids, saved = ids[:n], saved[:n]
+        reward = int(extract_answer(tok.decode(ids, skip_special_tokens=True)) == target)
+        local = torch.tensor([row, reward], dtype=torch.int32, device=device)
+        all_rows = local.new_empty(512)
+        dist.all_gather_into_tensor(all_rows, local, group=world)
+        rows, rewards = all_rows.cpu().view(32, 8, 2).unbind(-1)
+        if (rows != rows[:, :1]).any() or len(rows.unique()) != 32:
+            raise RuntimeError("Bad prompt group")
+        rewards = rewards.float()
+        mean, std = rewards.mean(1, keepdim=True), rewards.std(1, keepdim=True)
+        mixed, correct = int((std > 0).sum()), int(rewards.sum())
+        status("rewards", mixed=mixed, correct=correct)
+        if not mixed:
+            continue
+        advantage = ((rewards - mean) / (std + 1e-6)).flatten()[rank].item()
+        engine.release()
+        dist.barrier(group=world)
+        status("vllm_released", allocated_gib=torch.npu.memory_allocated() / 2**30)
+        tokens = torch.full((1, WIDTH), 2, dtype=torch.long)
+        tokens[0, :len(prompt)+n] = torch.tensor(prompt + ids)
+        actor.train()
+        with offload(actor, device):
+            begin = len(prompt) - 1
+            logits = actor(input_ids=tokens.to(device), use_cache=False,
+                           logits_to_keep=slice(begin, begin + n)).logits[0].float()
+            scores = logits.log_softmax(-1).gather(1, torch.tensor(ids, device=device)[:, None]).flatten().cpu()
+            mismatch = scores.detach().view(torch.int32) != saved.view(torch.int32)
+            if mismatch.any():
+                pos = int(mismatch.nonzero()[0])
+                print(f"DIFF rank={rank} i={pos} sampled={saved[pos]} hp={scores[pos].item()}", flush=True)
+            total, diff, bad = reduce([n, int(mismatch.sum()), int((~torch.isfinite(scores.detach() + saved)).sum())])
+            status("0diff", version=version, tokens=total, bitdiff=diff, nonfinite=bad)
+            if bad or diff or not scores.requires_grad:
+                raise RuntimeError("HP vs vLLM exact rescoring failed")
+            ratio = (scores - saved).exp()
+            loss = -torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.2) * advantage).sum() * (256 / total)
+            loss.backward()
+        record = dict(row=row, tokens=prompt + ids, prompt_length=len(prompt), version=version,
+                      sampled=saved.tolist(), rescored=scores.detach().tolist(), reward=reward,
+                      advantage=advantage, engine="vllm", seed=seed)
+        (output / f"step-{version + 1}-rank-{rank}.json").write_text(json.dumps(record))
+        del loss, logits, ratio, scores
+        gc.collect()
+        torch.npu.empty_cache()
+        status("optimizer", version=version, peak_gib=torch.npu.max_memory_allocated() / 2**30)
+        report = opt.step()
+        gc.collect()
+        torch.npu.empty_cache()
+        dist.barrier(group=world)
+        count = engine.publish(actor, opt.version)
+        dist.barrier(group=world)
+        status("published", version=opt.version, tensors=count, ranks=256)
+        # Score the identical sampled action under the new policy on both engines.
+        new_ids, new_lp = engine.generate(prompt, 1, seed)
+        with torch.no_grad():
+            actor.eval()
+            new_logits = actor(input_ids=tokens.to(device), use_cache=False,
+                               logits_to_keep=slice(begin, begin + 1)).logits[0, 0].float().log_softmax(-1)
+            hp_new = new_logits[new_ids[0]].cpu()
+            original = new_logits[ids[0]].cpu()
+            changed, mismatch = reduce([int(original != saved[0]),
+                                        int(not torch.isfinite(hp_new) or hp_new.view(torch.int32) !=
+                                            new_lp[0].view(torch.int32))])
+        if not changed or mismatch:
+            raise RuntimeError(f"New policy failed changed={changed} mismatch={mismatch}")
+        report.update(changed_first_action=changed, correct=correct, mixed_groups=mixed, tokens=total,
+                      bitdiff=diff, post_publish_bitdiff=mismatch, tensors_per_rank=count, engine="vllm")
+        reports.append(report)
+        status("step_complete", **report)
+        if not rank:
+            (output / "steps.json").write_text(json.dumps(reports, indent=2))
+    if len(reports) != 2:
+        raise RuntimeError("Two nonzero updates required")
+    engine.release()
+    dist.barrier(group=world)
+    (output / f"rank-{rank}.ok").touch()
+    status("PASS", engine="vllm", steps=2, world_size=256)

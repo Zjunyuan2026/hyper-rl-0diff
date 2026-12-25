@@ -33,6 +33,8 @@ def verify_response(record, table, tokenizer):
     check(0 <= row < len(table["question"]), "Invalid GSM8K row")
     question = table["question"][row].strip()
     prompt = question + '\nSolve step by step. End with "#### NUMBER" on its own line.'
+    if record.get("engine") == "vllm":
+        prompt = question + '\nReturn only the final numeric answer formatted as "#### NUMBER".'
     expected = [0] + tokenizer.encode("<｜User｜>" + prompt + "<｜Assistant｜>", add_special_tokens=False).ids
     prefix = record["prompt_length"]
     check(record["tokens"][:prefix] == expected, f"GSM8K prompt mismatch at row {row}")
@@ -49,6 +51,10 @@ def verify_response(record, table, tokenizer):
 def audit_step(folder, report, step, world=256, group=8, inputs=None):
     """Recompute exact FP32 equality from the two independent serialized log probabilities."""
     check(report["version"] == step, "Version order")
+    independent = report.get("engine") == "vllm"
+    if independent:
+        check(report["post_publish_bitdiff"] == 0 and report["tensors_per_rank"] > 0, "vLLM publication")
+    limit = 12 if independent else 256
     for field in ("norm", "changed_dense", "changed_expert", "changed_first_action"):
         check(math.isfinite(report[field]) and report[field] > 0, f"Invalid {field}")
     check(0 < report["clip"] <= 1, "Bad gradient clipping")
@@ -60,13 +66,14 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None):
             label = f"step-{step}-rank-{rank}"
             record = json.loads((folder / (label + ".json")).read_bytes())
             check(record["version"] == step - 1, label + " stale version")
+            check(record.get("engine") == report.get("engine"), label + " wrong engine")
             prefix = record["prompt_length"]
             ids = record["tokens"]
             a, b = record["sampled"], record["rescored"]
             check(1 < prefix <= 128 and ids[0] == 0 and all(type(x) is int and 0 <= x < 129280 for x in ids),
                   label + " invalid token ids")
-            check(0 < len(a) == len(b) == len(ids) - prefix <= 256, label + " action count")
-            check(1 not in ids[prefix:-1] and (len(a) == 256 or ids[-1] == 1), label + " EOS")
+            check(0 < len(a) == len(b) == len(ids) - prefix <= limit, label + " action count")
+            check(1 not in ids[prefix:-1] and (len(a) == limit or ids[-1] == 1), label + " EOS")
             for index, (x, y) in enumerate(zip(a, b)):
                 check(math.isfinite(x) and math.isfinite(y) and x <= 0 and y <= 0
                       and struct.pack("<f", x) == struct.pack("<f", y), f"{label} action {index}")

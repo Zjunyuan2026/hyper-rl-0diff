@@ -266,6 +266,7 @@ def main():
     parser.add_argument("action", choices=["render", "check", "run", "train-check", "train"],
                         nargs="?", default="render")
     parser.add_argument("--meta", type=Path)
+    parser.add_argument("--vllm", action="store_true", help="Independent vLLM, rank-local publication, short responses")
     parser.add_argument("--minutes", type=int, default=70)
     parser.add_argument("--zone")
     parser.add_argument("--extra-path", default="")
@@ -274,6 +275,8 @@ def main():
     parser.add_argument("--data", type=Path, help="Mount the GSM8K Parquet directory for input checks")
     args = parser.parse_args()
     training = args.action in ("train", "train-check")
+    if args.vllm and not training:
+        parser.error("--vllm requires train or train-check")
     if training and (not args.model or not args.meta or not 5 <= args.minutes <= 110):
         parser.error("Supply --model --data --meta and a training duration of 5 to 110 minutes")
     if (args.model is None) != (args.data is None):
@@ -292,6 +295,9 @@ def main():
         sys.exit("Missing launcher")
     job = manifest(name, args.zone, template, args.extra_path, args.model, args.data)
     config = prepare_training(job, directory, args.meta, args.minutes) if training else {}
+    if args.vllm:
+        config["vllm"] = True
+        print("Independent vLLM TP1, EP128, two short-answer updates", flush=True)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     if training:
         (directory / "ds41_entry.py").write_bytes((ROOT / "ds41_entry.py").read_bytes())
