@@ -14,6 +14,7 @@
 # ============================================================================
 """Offline checks for the native EP adapter and immutable Engram rows."""
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -21,7 +22,8 @@ from unittest.mock import patch
 
 import torch
 
-from ds41_native import Rows, native_config, release_weights, transfer
+from ds41_native import LocalExperts, Rows, native_config, release_weights, transfer
+from ds41_vrun import configure_native_opp
 
 
 class _Lookup:
@@ -35,6 +37,59 @@ class _Lookup:
 
 class TestNative(unittest.TestCase):
     """Verify the lookup history and the weight lifetime separately from NPU generation."""
+
+    def test_native_opp_order(self):
+        with patch.dict(os.environ, {"ASCEND_CUSTOM_OPP_PATH": "train:multi"}):
+            configure_native_opp()
+            configure_native_opp()
+            train, multi, vendor = os.environ["ASCEND_CUSTOM_OPP_PATH"].split(":")
+            self.assertEqual((train, multi), ("train", "multi"))
+            self.assertTrue(vendor.endswith("/_cann_ops_custom/vendors/custom_transformer"))
+
+    def test_routing_bias_only_affects_selection(self):
+        gate = torch.nn.Linear(1, 384, bias=False)
+        with torch.no_grad():
+            gate.weight.copy_(torch.linspace(-2, 2, 384)[:, None])
+        gate.e_score_correction_bias = torch.zeros(384)
+        gate.e_score_correction_bias[0] = 4
+        group = object()
+        with torch.device("meta"):
+            experts = LocalExperts(group, num_experts=384, top_k=6, scoring_func="sqrtsoftplus",
+                                   shared_experts=torch.nn.Identity(), gate=gate, hash_indices_table=None,
+                                   swiglu_limit=10, routed_scaling_factor=1.5)
+
+        def exchange(hidden, ids, local, peers, compute):
+            self.assertIs(peers, group)
+            self.assertEqual(local, 3)
+            self.assertEqual(ids.tolist(), [[0, 383, 382, 381, 380, 379]])
+            return ids.float().unsqueeze(-1)
+
+        with patch("ds41_experts.route", side_effect=exchange):
+            x = torch.ones(1, 1)
+            output = experts(x, x)
+        selected = torch.tensor([0, 383, 382, 381, 380, 379])
+        uncorrected = torch.log1p(gate.weight[selected, 0].exp()).sqrt()
+        expected = 1 + 1.5 * (selected * uncorrected).sum() / uncorrected.sum()
+        torch.testing.assert_close(output.squeeze(), expected)
+
+    def test_republish_grouped_projection(self):
+        key = "model.layers.0.self_attn.wo_a.weight"
+        model = torch.nn.Module()
+        source = torch.arange(24).reshape(6, 4).float()
+        param = torch.nn.Parameter(torch.empty_like(source))
+        with patch.object(model, "named_parameters", return_value=[(key, param)]), \
+                patch("ds41_native.sources", return_value={key: source}):
+            transfer(model, None, 0)
+            self.assertTrue(torch.equal(param, source))
+            param.data = param.view(2, 3, 4).transpose(1, 2).contiguous()
+            release_weights(model)
+            source.add_(100)
+            transfer(model, None, 1)
+            self.assertTrue(torch.equal(param, torch.stack([source[:3].T, source[3:].T])))
+            self.assertNotEqual(param.data_ptr(), source.data_ptr())
+            with patch("ds41_native.sources", return_value={key: source.view(4, 6)}):
+                with self.assertRaisesRegex(RuntimeError, "Native shape"):
+                    transfer(model, None, 2)
 
     def test_miles_config(self):
         flat = dict(model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"], dtype="bfloat16",
