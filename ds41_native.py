@@ -178,6 +178,8 @@ def release_weights(model: nn.Module) -> int:
 def install(meta, stage, group, actor):
     """Use the vendor decoder and attention unchanged, with shard-aware loading and lookup."""
     from vllm import ModelRegistry
+    from vllm.plugins import load_general_plugins
+    load_general_plugins()
     from vllm_ascend.models.deepseek_v41 import model as native
 
     rows = Rows(meta, stage)
@@ -234,7 +236,7 @@ class NativeEngine(Engine):
         save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
         cls = install(meta, stage, group, actor)
         self.llm = LLM(model=str(folder), tokenizer=str(meta.resolve()), skip_tokenizer_init=False,
-                       dtype="bfloat16", enforce_eager=True,
+                       dtype="bfloat16", enforce_eager=True, language_model_only=True,
                        max_model_len=256, tensor_parallel_size=1, max_num_seqs=1, block_size=128,
                        max_num_batched_tokens=256, enable_prefix_caching=False, enable_chunked_prefill=False,
                        additional_config={"weight_nz_mode": 0},
