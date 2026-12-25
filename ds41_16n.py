@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Run a bounded 16-node Ray and HCCL check using a local AscendJob image."""
+"""Run bounded 16-node checks or an explicit two-step shared HP experiment."""
 
 import argparse
 import json
@@ -64,6 +64,11 @@ if [[ -n ${DS41_MODEL:-} ]]; then
 fi
 python -c 'import torch,torch_npu; n=torch.npu.device_count(); print("NPU",n); assert n==16'
 unset RANK WORLD_SIZE LOCAL_RANK LOCAL_WORLD_SIZE MASTER_ADDR MASTER_PORT
+if [[ -n ${FLASH_META:-} ]]; then
+    python -B "$PROJECT_ROOT/ds41_storage.py" --model "$DS41_MODEL" --data "$DS41_DATA" --metadata "$FLASH_META" --folder "$FLASH_STAGE"
+    touch "$RUN/staged-$i"
+    for node in {0..15}; do until test -e "$RUN/staged-$node"; do sleep 2; done; done
+fi
 opts=(--node-ip-address="$HCCL_IF_IP" --resources="{\"NPU\":16,\"rl_node_${i}\":1}" --min-worker-port=20000 --max-worker-port=28999 --disable-usage-stats)
 if (( i==0 )); then
     ray start --head --port=6166 --include-dashboard=false "${opts[@]}"
@@ -77,9 +82,10 @@ for _ in range(180):
     if len(nodes)==16 and len({n["NodeManagerAddress"] for n in nodes})==16: break
     time.sleep(2)
 else: raise RuntimeError("expected 16 Ray nodes")'
-    python -m hyper_rl.launcher.launch_multinode --nodes 16 --nproc 16 --device-base 0 --no-relay --no-cleanup --workdir "$RUN" --run-id probe --master-addr "$HCCL_IF_IP" --config "$RUN/probe.json" --module ds41_probe
+    python -m hyper_rl.launcher.launch_multinode --nodes 16 --nproc 16 --device-base 0 --no-relay --no-cleanup --workdir "$RUN" --run-id probe --master-addr "$HCCL_IF_IP" --config "$RUN/probe.json" --module "${FLASH_ENTRY:-ds41_probe}"
     for rank in {0..255}; do test -f "$RUN/rank-$rank.ok"; done
-    echo "PASS 16 nodes / 256 ranks"
+    if [[ -n ${FLASH_META:-} ]]; then test -s "$RUN/steps.json"; fi
+    echo "PASS 16 nodes / 256 ranks ${FLASH_ENTRY:-ds41_probe}"
     touch "$RUN/pass"
 else
     until test -s "$RUN/ip"; do sleep 2; done
@@ -181,18 +187,34 @@ def kube(namespace, *args, timeout=45):
     return subprocess.check_output(command, text=True, timeout=timeout).strip()
 
 
-def monitor(namespace, name, directory):
+def monitor(namespace, name, directory, seconds=1500, training=False):
     """Wait for all rank markers or a bounded failure."""
-    end = time.monotonic() + 1500
+    end = time.monotonic() + seconds
+    offset = 0
     while time.monotonic() < end:
         if (directory / "pass").exists():
+            if training:
+                reports = json.loads((directory / "steps.json").read_bytes())
+                if ([r["version"] for r in reports] != [1, 2] or
+                        not all(r["bitdiff"] == 0 and r["tokens"] > 0 and r["norm"] > 0 for r in reports)):
+                    sys.exit("Invalid training reports")
+                print("PASS HP two-step GRPO", reports, flush=True)
             print("PASS 16 nodes / 256 ranks", flush=True)
             return
+        log = directory / "runs/probe/node0.log"
+        if training and log.is_file():
+            with log.open(encoding="utf-8", errors="replace") as stream:
+                stream.seek(offset)
+                for line in stream:
+                    if "FLASH " in line or "Error:" in line:
+                        print(line.rstrip()[:600], flush=True)
+                offset = stream.tell()
         if any(directory.glob("failed-*")):
             sys.exit(f"Pod failure. See {directory}")
         pods = json.loads(kube(namespace, "get", "pods", "-l", "ds41-probe=" + name, "-o", "json"))["items"]
         states = [pod["status"]["phase"] for pod in pods]
-        print("Running", states.count("Running"), "Pending", states.count("Pending"), flush=True)
+        print("Running", states.count("Running"), "Pending", states.count("Pending"),
+              "Staged", len(list(directory.glob("staged-*"))), flush=True)
         if "Failed" in states:
             sys.exit("Failed Pod")
         time.sleep(10)
@@ -218,16 +240,42 @@ def interrupt(*_):
     raise KeyboardInterrupt
 
 
+def prepare_training(job, directory, meta, minutes):
+    """Use an isolated per-Pod staging directory, without embedding private inputs in source control."""
+    relative = meta.resolve(strict=True).relative_to(ROOT)
+    for file in ("engram_released.json", "headers.json", "config.json", "train.parquet", "tokenizer.json"):
+        if not (meta / file).is_file():
+            raise ValueError(f"Missing {file} in supplied metadata folder")
+    seconds = minutes * 60
+    stage = "/dev/shm/" + directory.name
+    for replica in job["spec"]["replicaSpecs"].values():
+        pod = replica["template"]["spec"]
+        pod["activeDeadlineSeconds"] = seconds + 45
+        container = pod["containers"][0]
+        root = container["workingDir"]
+        metadata = str(Path(root) / relative)
+        container["command"][-1] = f'exec timeout -k 15s {seconds}s bash "$RUN/start.sh"'
+        container["env"].extend([dict(name="FLASH_META", value=metadata), dict(name="FLASH_STAGE", value=stage),
+                                 dict(name="FLASH_ENTRY", value="ds41_entry")])
+    return dict(model="/inputs/model", metadata=metadata, stage=stage, root=root)
+
+
 def main():
-    """Render locally by default. Only run creates an AscendJob."""
+    """Only run and train create an AscendJob. Training requires explicit model, data and metadata."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["render", "check", "run"], nargs="?", default="render")
+    parser.add_argument("action", choices=["render", "check", "run", "train-check", "train"],
+                        nargs="?", default="render")
+    parser.add_argument("--meta", type=Path)
+    parser.add_argument("--minutes", type=int, default=70)
     parser.add_argument("--zone")
     parser.add_argument("--extra-path", default="")
     parser.add_argument("--template", type=Path, required=True)
     parser.add_argument("--model", type=Path, help="Mount the full Miles checkpoint for input checks")
     parser.add_argument("--data", type=Path, help="Mount the GSM8K Parquet directory for input checks")
     args = parser.parse_args()
+    training = args.action in ("train", "train-check")
+    if training and (not args.model or not args.meta or not 5 <= args.minutes <= 110):
+        parser.error("Supply --model --data --meta and a training duration of 5 to 110 minutes")
     if (args.model is None) != (args.data is None):
         parser.error("--model and --data must be provided together")
     if args.model is not None:
@@ -238,13 +286,16 @@ def main():
             parquet(args.data / (split + ".parquet"))
     template = json.loads(args.template.read_text(encoding="utf-8"))
     namespace = template["metadata"]["namespace"]
-    name = "ds41-check-" + uuid.uuid4().hex[:16]
+    name = ("ds41-grpo-" if training else "ds41-check-") + uuid.uuid4().hex[:16]
     directory = ROOT / "results" / name
     if not (ROOT / "hyper_rl/launcher/launch_multinode.py").is_file():
         sys.exit("Missing launcher")
     job = manifest(name, args.zone, template, args.extra_path, args.model, args.data)
+    config = prepare_training(job, directory, args.meta, args.minutes) if training else {}
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    for filename, data in {"start.sh": BOOT, "ds41_probe.py": SMOKE, "probe.json": "{}",
+    if training:
+        (directory / "ds41_entry.py").write_bytes((ROOT / "ds41_entry.py").read_bytes())
+    for filename, data in {"start.sh": BOOT, "ds41_probe.py": SMOKE, "probe.json": json.dumps(config),
                            "job.json": json.dumps(job, indent=2)}.items():
         (directory / filename).write_text(data, encoding="utf-8")
     print(directory, namespace, args.zone, flush=True)
@@ -252,12 +303,12 @@ def main():
         from scripts.ds41_preflight import mounts
 
         mounts(directory / "job.json", {"model": args.model, "data": args.data, "artifacts": ROOT / ".validation"})
-        print("Master + 15 workers. Input checks and HCCL only. No training or weight publication.")
+        print("Two shared HP GRPO updates, 256 ranks" if training else "Master + 15 workers. HCCL check only.")
     if args.action == "render":
         return
     path = str(directory / "job.json")
     print(kube(namespace, "create", "--dry-run=server", "-f", path))
-    if args.action == "check":
+    if args.action in ("check", "train-check"):
         return
     print(f"Emergency cleanup: sudo kubectl delete ascendjob {name} -n {namespace} "
           "--cascade=foreground --wait=true --timeout=180s", flush=True)
@@ -266,7 +317,7 @@ def main():
     uid = None
     try:
         uid = kube(namespace, "create", "-f", path, "-o", "jsonpath={.metadata.uid}")
-        monitor(namespace, name, directory)
+        monitor(namespace, name, directory, args.minutes * 60 if training else 1500, training)
     finally:
         for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, signal.SIG_IGN)

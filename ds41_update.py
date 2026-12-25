@@ -176,7 +176,8 @@ def probe(device):
     opt = torch.optim.AdamW(reference, lr=1e-4, foreach=False)
     shard = ShardedAdam(model, replicas, lr=1e-4, limit=8192)
     for step in range(2):
-        direction = 1 if not step else -0.5
+        # After clipping, exact sign reversal nearly cancels momentum and rounds the dense BF16 update away.
+        direction = 1 if not step else 0.5
         for p in model.parameters():
             p.grad = torch.full_like(p, (rank + 1) * direction)
         # Dense gradients average over the world, routed gradients sum over each replica pair.
