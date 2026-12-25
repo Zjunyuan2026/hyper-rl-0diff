@@ -226,16 +226,19 @@ class NativeEngine(Engine):
     def __init__(self, meta, stage, group, actor, rank):
         from safetensors.torch import save_file
         from vllm import LLM
+        from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
         self.tmp = tempfile.TemporaryDirectory()
         folder = Path(self.tmp.name)
         cfg = native_config(json.loads((meta / "config.json").read_bytes()))
+        # The v5 tokenizer may round-trip the flattened config before setting the instance attributes.
+        DeepseekV41Config.max_position_embeddings = cfg["text_config"]["max_position_embeddings"]
         (folder / "config.json").write_text(json.dumps(cfg))
         for name in ("tokenizer.json", "tokenizer_config.json"):
             (folder / name).symlink_to((meta / name).resolve())
         save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
         cls = install(meta, stage, group, actor)
-        self.llm = LLM(model=str(folder), tokenizer=str(meta.resolve()), skip_tokenizer_init=False,
+        self.llm = LLM(model=str(folder), tokenizer=str(folder), skip_tokenizer_init=False,
                        dtype="bfloat16", enforce_eager=True, language_model_only=True,
                        max_model_len=256, tensor_parallel_size=1, max_num_seqs=1, block_size=128,
                        max_num_batched_tokens=256, enable_prefix_caching=False, enable_chunked_prefill=False,
