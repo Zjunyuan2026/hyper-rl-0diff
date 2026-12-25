@@ -233,7 +233,8 @@ class NativeEngine(Engine):
             (folder / name).symlink_to((meta / name).resolve())
         save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
         cls = install(meta, stage, group, actor)
-        self.llm = LLM(model=str(folder), skip_tokenizer_init=True, dtype="bfloat16", enforce_eager=True,
+        self.llm = LLM(model=str(folder), tokenizer=str(meta.resolve()), skip_tokenizer_init=False,
+                       dtype="bfloat16", enforce_eager=True,
                        max_model_len=256, tensor_parallel_size=1, max_num_seqs=1, block_size=128,
                        max_num_batched_tokens=256, enable_prefix_caching=False, enable_chunked_prefill=False,
                        additional_config={"weight_nz_mode": 0},
