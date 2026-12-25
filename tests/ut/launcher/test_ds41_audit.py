@@ -89,3 +89,12 @@ class TestAudit(unittest.TestCase):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     path.write_text(json.dumps({**record, **change}), encoding="utf-8")
                     audit_step(folder, report, 1, 2, 2)
+            native = dict(report, engine="native", post_publish_bitdiff=1, tensors_per_rank=964, bitdiff=1)
+            for rank in (0, 1):
+                path = folder / f"step-1-rank-{rank}.json"
+                data = dict(record, engine="native", reward=rank, advantage=(rank-0.5) / (0.5**0.5 + 1e-6),
+                            rescored=[-1.0 - 0.01 * rank, -0.0])
+                path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(audit_step(folder, native, 1, 2, 2), {61})
+            with self.assertRaisesRegex(ValueError, "Action totals"):
+                audit_step(folder, dict(native, bitdiff=0), 1, 2, 2)
