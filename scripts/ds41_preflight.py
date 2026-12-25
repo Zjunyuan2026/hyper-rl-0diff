@@ -92,6 +92,9 @@ def checkpoint(model: Path, ep: int) -> None:
             raise ValueError(f"Unexpected Engram shape {shape} at layer {layer}")
         for key in sorted(k for k in tensors if k.startswith(prefix)):
             print(key, *tensors[key])
+        if dtype == "F8_E4M3":
+            if shape[1] % 32 or tensors.get(prefix + "scale") != ("F8_E8M0", [shape[0], shape[1] // 32]):
+                raise ValueError(f"Unexpected Engram block scale layout at layer {layer}")
         if dtype != "BF16":
             print(f"REVIEW layer {layer} needs a verified {dtype} decoder for BF16 shared memory")
     print(f"Engram BF16 one copy={2 * sum(rows) * text['engram_head_dim'] / 2**30:.2f} GiB")
@@ -114,6 +117,8 @@ def _file(path: Path) -> None:
     info = path.stat()
     if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
         raise ValueError(f"Not a nonempty file: {path}")
+    with path.open("rb") as stream:
+        stream.read(1)
 
 
 def _vendor(root: Path, train: bool) -> None:
@@ -167,26 +172,37 @@ def mounts(template: Path, paths: dict) -> None:
         raise ValueError(f"Template lacks hostPath coverage for {sorted(paths.keys() - covered)}")
 
 
-def main() -> int:
-    """Check each input independently, including when the login user cannot read private artifacts."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("model", "data", "artifacts", "template"):
-        parser.add_argument("--" + arg, type=Path, required=True)
-    parser.add_argument("--ep", type=int, required=True, help="Proposed group size for arithmetic only")
-    args = parser.parse_args()
-    root = args.artifacts
-    paths = {"model": args.model, "data": args.data, "artifacts": root}
-    checks = {
-        "checkpoint headers": lambda: checkpoint(args.model, args.ep),
-        "train": lambda: parquet(args.data / "train.parquet"),
-        "test": lambda: parquet(args.data / "test.parquet"),
+def artifact_checks(root: Path) -> dict:
+    """Return independent file checks that can also run under the container identity."""
+    return {
         "HP": lambda: (root / "hp_5d16466e/hyper_parallel/__init__.py").stat(),
         "Multicore": lambda: _file(root / "hyper_multicore_0.5.0/hyper_multicore/lib/set_env.bash"),
         "train OPP": lambda: _vendor(root / "train_smla_v1", True),
         "rollout OPP": lambda: _vendor(root / "vllm_ascend_csa_v2", False),
         "Indexer": lambda: _indexer(root / "indexer_topk_v1"),
-        "mounts": lambda: mounts(args.template, paths),
     }
+
+
+def main() -> int:
+    """Check each input independently, including when the login user cannot read private artifacts."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--artifacts", type=Path, required=True)
+    parser.add_argument("--artifacts-only", action="store_true")
+    for arg in ("model", "data", "template"):
+        parser.add_argument("--" + arg, type=Path)
+    parser.add_argument("--ep", type=int, help="Proposed group size for arithmetic only")
+    args = parser.parse_args()
+    checks = artifact_checks(args.artifacts)
+    if not args.artifacts_only:
+        if None in (args.model, args.data, args.template, args.ep):
+            parser.error("Full checks need --model --data --template --ep")
+        paths = {"model": args.model, "data": args.data, "artifacts": args.artifacts}
+        checks.update({
+            "checkpoint headers": lambda: checkpoint(args.model, args.ep),
+            "train": lambda: parquet(args.data / "train.parquet"),
+            "test": lambda: parquet(args.data / "test.parquet"),
+            "mounts": lambda: mounts(args.template, paths),
+        })
     issues = 0
     for label, check in checks.items():
         try:

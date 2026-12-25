@@ -55,6 +55,13 @@ exec > >(tee "$RUN/start-$i.log") 2>&1
 trap 'touch "$RUN/failed-$i"' ERR
 test -r "$PROJECT_ROOT/hyper_rl/launcher/launch_multinode.py"
 for path in ${EXTRA_PATH//:/ }; do test -d "$path"; done
+if [[ -n ${DS41_MODEL:-} ]]; then
+    test -r "$DS41_MODEL/config.json"
+    test -r "$DS41_MODEL/model.safetensors.index.json"
+    test -r "$DS41_DATA/train.parquet"
+    test -r "$DS41_DATA/test.parquet"
+    python -B "$PROJECT_ROOT/scripts/ds41_preflight.py" --artifacts "$PROJECT_ROOT/.validation" --artifacts-only
+fi
 python -c 'import torch,torch_npu; n=torch.npu.device_count(); print("NPU",n); assert n==16'
 unset RANK WORLD_SIZE LOCAL_RANK LOCAL_WORLD_SIZE MASTER_ADDR MASTER_PORT
 opts=(--node-ip-address="$HCCL_IF_IP" --resources="{\"NPU\":16,\"rl_node_${i}\":1}" --min-worker-port=20000 --max-worker-port=28999 --disable-usage-stats)
@@ -82,7 +89,37 @@ fi
 """
 
 
-def manifest(name, zone, template, extra_path):
+def add_inputs(pod: dict, model: Path, data: Path) -> None:
+    """Mount the two input directories read-only, keeping the existing checkout and memory budget."""
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    container = pod["containers"][0]
+    mounts = {m["mountPath"]: m for m in container["volumeMounts"]}
+    shm = mounts.get("/dev/shm", {})
+    shared = volumes.get(shm.get("name"), {}).get("emptyDir", {})
+    if shared.get("medium") != "Memory" or shm.get("readOnly"):
+        raise ValueError("Expected a writable memory-backed /dev/shm")
+    shared["sizeLimit"] = "600Gi"
+    for key, directory in (("model", model), ("data", data)):
+        name = "ds41-" + key
+        target = "/inputs/" + key
+        if name in volumes or target in mounts:
+            raise ValueError(f"Conflicting input volume or mount for {name}")
+        path = directory.resolve(strict=True)
+        if not path.is_dir() or path == path.parent:
+            raise ValueError(f"Expected dedicated input directory for {name}")
+        for mount in mounts.values():
+            host = volumes[mount["name"]].get("hostPath", {}).get("path")
+            if not host or mount.get("readOnly"):
+                continue
+            base = Path(host).resolve()
+            if path.is_relative_to(base) or base.is_relative_to(path):
+                raise ValueError(f"{name} overlaps a writable hostPath mount at {mount['mountPath']}")
+        pod["volumes"].append(dict(name=name, hostPath=dict(path=str(path), type="Directory")))
+        container["volumeMounts"].append(dict(name=name, mountPath=target, readOnly=True))
+        container["env"].append(dict(name="DS41_" + key.upper(), value=target))
+
+
+def manifest(name, zone, template, extra_path, model=None, data=None):
     """Use the local job's image, namespace, placement and existing volume mappings."""
     import copy
 
@@ -130,6 +167,8 @@ def manifest(name, zone, template, extra_path):
         container.pop("args", None)
         container.update(workingDir=root, env=env,
                          command=["/bin/bash", "-c", 'exec timeout -k 15s 1200s bash "$RUN/start.sh"'])
+        if model is not None:
+            add_inputs(pod, model, data)
     policy = spec.setdefault("runPolicy", {})
     policy["backoffLimit"] = 0
     policy.setdefault("schedulingPolicy", {})["minAvailable"] = 16
@@ -186,19 +225,34 @@ def main():
     parser.add_argument("--zone")
     parser.add_argument("--extra-path", default="")
     parser.add_argument("--template", type=Path, required=True)
+    parser.add_argument("--model", type=Path, help="Mount the full Miles checkpoint for input checks")
+    parser.add_argument("--data", type=Path, help="Mount the GSM8K Parquet directory for input checks")
     args = parser.parse_args()
+    if (args.model is None) != (args.data is None):
+        parser.error("--model and --data must be provided together")
+    if args.model is not None:
+        from scripts.ds41_preflight import checkpoint, parquet
+
+        checkpoint(args.model, ep=128)
+        for split in ("train", "test"):
+            parquet(args.data / (split + ".parquet"))
     template = json.loads(args.template.read_text(encoding="utf-8"))
     namespace = template["metadata"]["namespace"]
     name = "ds41-check-" + uuid.uuid4().hex[:16]
     directory = ROOT / "results" / name
     if not (ROOT / "hyper_rl/launcher/launch_multinode.py").is_file():
         sys.exit("Missing launcher")
-    directory.mkdir(parents=True, exist_ok=False)
-    job = manifest(name, args.zone, template, args.extra_path)
+    job = manifest(name, args.zone, template, args.extra_path, args.model, args.data)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     for filename, data in {"start.sh": BOOT, "ds41_probe.py": SMOKE, "probe.json": "{}",
                            "job.json": json.dumps(job, indent=2)}.items():
         (directory / filename).write_text(data, encoding="utf-8")
     print(directory, namespace, args.zone, flush=True)
+    if args.model is not None:
+        from scripts.ds41_preflight import mounts
+
+        mounts(directory / "job.json", {"model": args.model, "data": args.data, "artifacts": ROOT / ".validation"})
+        print("Master + 15 workers. Input checks and HCCL only. No training or weight publication.")
     if args.action == "render":
         return
     path = str(directory / "job.json")
