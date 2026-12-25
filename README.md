@@ -170,6 +170,7 @@ Define tasks, tools, and rewards in Python. The [GSM8K agent](examples/gsm8k/age
 | [Architecture](docs/architecture.md) | Training lifecycle and extension interfaces |
 | [Agentic RL](docs/agentic_rl.md) | Multi-turn interactions and program agents |
 | [vLLM Rollout](docs/vllm_rollout.md) | Deployment, weight synchronization, and supported combinations |
+| [DeepSeek-V4.1-Flash on 16 A3 nodes (Chinese)](docs/ds41_16n_0diff.zh.md) | Pinned two-step GSM8K run, colocated HP and vLLM, weight publication and bitwise log probability checks |
 | [Feature Navigation](docs/rl-navigation.md) | Configuration, implementation, and test entry points |
 
 ---
