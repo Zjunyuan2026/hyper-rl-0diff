@@ -93,6 +93,9 @@ class FlashWorker(nn.Module):
     def compute_logits(self, hidden_states):
         return self.hp.lm_head(hidden_states)
 
+    # HP materialization checks tensor version counters, including during vLLM bootstrap.
+    @torch.inference_mode(False)
+    @torch.no_grad()
     def publish(self, actor, version):
         if self.hp is not None or version != self.version + 1:
             raise RuntimeError("Invalid policy handover")

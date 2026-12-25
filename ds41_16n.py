@@ -309,7 +309,11 @@ def main():
         from scripts.ds41_preflight import mounts
 
         mounts(directory / "job.json", {"model": args.model, "data": args.data, "artifacts": ROOT / ".validation"})
-        print("Two shared HP GRPO updates, 256 ranks" if training else "Master + 15 workers. HCCL check only.")
+        if training:
+            engine = "HP + independent vLLM" if args.vllm else "shared HP"
+            print(f"Two GRPO updates, 256 ranks, {engine}")
+        else:
+            print("Master + 15 workers. HCCL check only.")
     if args.action == "render":
         return
     path = str(directory / "job.json")
