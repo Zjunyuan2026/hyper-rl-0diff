@@ -1,0 +1,69 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Publication lifecycle checks with a small in-process inference replica."""
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import torch
+
+import ds41_vengine as engine
+
+
+def _replica() -> torch.nn.Module:
+    return torch.nn.Sequential(torch.nn.Linear(3, 4).bfloat16(), torch.nn.LayerNorm(4))
+
+
+class TestReplica(unittest.TestCase):
+    """Test handover without importing vLLM or requiring an accelerator."""
+
+    def setUp(self) -> None:
+        config = SimpleNamespace(hf_config=SimpleNamespace(hp_recipe={"capacity": 128}))
+        self.worker = engine.FlashWorker(vllm_config=SimpleNamespace(model_config=config))
+        self.actor = _replica()
+
+    @patch.object(engine, "_FACTORY", _replica)
+    def test_republish_with_retained_submodule(self) -> None:
+        """A surviving Python reference must not keep a retired parameter's storage alive."""
+        for version in range(3):
+            with torch.inference_mode():
+                self.assertEqual(self.worker.publish(self.actor, version), 4)
+            retained = self.worker.hp[0]
+            for name, dest in self.worker.hp.named_parameters():
+                source = self.actor.get_parameter(name)
+                self.assertFalse(dest.is_inference())
+                self.assertFalse(dest.requires_grad)
+                self.assertTrue(source.requires_grad)
+                self.assertNotEqual(source.data_ptr(), dest.data_ptr())
+                self.assertTrue(torch.equal(source.view(torch.int16), dest.view(torch.int16)))
+            with torch.no_grad():
+                self.actor[0].weight.add_(1)
+            self.assertFalse(torch.equal(self.actor[0].weight, retained.weight))
+            with self.assertRaisesRegex(RuntimeError, "handover"):
+                self.worker.publish(self.actor, version + 1)
+            expected = self.actor[0].weight.detach().clone()
+            self.assertEqual(engine._drop(self.worker), version)
+            self.assertEqual(retained.weight.untyped_storage().nbytes(), 0)
+            self.assertTrue(torch.equal(self.actor[0].weight, expected))
+            with self.assertRaisesRegex(RuntimeError, "handover"):
+                self.worker.publish(self.actor, version)
+
+    def test_reject_aliased_storage(self) -> None:
+        """A separate module with the same parameter storage is not an independent publication."""
+        replica = _replica()
+        replica[0].weight = torch.nn.Parameter(self.actor[0].weight.detach())
+        with patch.object(engine, "_FACTORY", lambda: replica), self.assertRaisesRegex(RuntimeError, "independent"):
+            self.worker.publish(self.actor, 0)
+        self.assertEqual(self.worker.version, -1)
