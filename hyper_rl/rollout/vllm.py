@@ -25,6 +25,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
 from typing import Any, Mapping, Optional, Union
 from urllib import error as urllib_error
@@ -123,9 +124,11 @@ class VLLMHTTPClient(VLLMWeightSyncClientMixin):
         model_name: str,
         request_timeout: float,
         router_capture_spec: Optional[RouterCaptureSpec] = None,
+        shutdown_timeout: int = 0,
     ) -> None:
         """Bind a persistent HTTP client and optional owned process to one endpoint."""
         self._process = process
+        self._shutdown_timeout = shutdown_timeout
         self._base_url = base_url.rstrip("/")
         self._model_name = model_name
         self._request_timeout = request_timeout
@@ -644,8 +647,8 @@ class VLLMHTTPClient(VLLMWeightSyncClientMixin):
         process_group_id = self._process.pid
         parent_running = self._process.poll() is None
         try:
-            if parent_running and os.environ.get("HYPER_RL_VLLM_LEADER_FIRST") == "1":
-                # Let the colocated API leader release its workers before group cleanup.
+            if parent_running and (self._shutdown_timeout or os.environ.get("HYPER_RL_VLLM_LEADER_FIRST") == "1"):
+                # Let vLLM close API clients before it drains the DP engines and communication groups.
                 os.kill(process_group_id, signal.SIGTERM)
             else:
                 os.killpg(process_group_id, signal.SIGTERM)
@@ -656,7 +659,7 @@ class VLLMHTTPClient(VLLMWeightSyncClientMixin):
             return
         if parent_running:
             try:
-                self._process.wait(timeout=20)
+                self._process.wait(timeout=max(20, self._shutdown_timeout + 10))
             except subprocess.TimeoutExpired:
                 self._kill_process_group(process_group_id)
                 self._process.wait(timeout=10)
@@ -727,6 +730,16 @@ class VLLMHTTPClient(VLLMWeightSyncClientMixin):
 _VLLMHTTPClient = VLLMHTTPClient
 
 
+def _unified_shutdown_timeout() -> int:
+    """Allow the vLLM 0.30 service to drain its worker groups before process cleanup."""
+    try:
+        runtime = package_version("vllm").split("+", maxsplit=1)[0]
+    except PackageNotFoundError:
+        # The configuration-only process can lack the optional vLLM distribution.
+        return 0
+    return 60 if runtime == "0.30.0" else 0
+
+
 class VLLMGenerationEngine:
     """Adapt optional vLLM generation to the shared rollout contract."""
     name = "vllm"
@@ -755,6 +768,7 @@ class VLLMGenerationEngine:
         self._unified_numerical_policy_snapshots: Optional[list[dict[str, Any]]] = None
         if self._rollout_model.implementation == "unified":
             self._unified_execution = parse_unified_payload(self._config.get("unified_execution"))
+        self._shutdown_timeout = _unified_shutdown_timeout() if self._unified_execution else 0
         self._client = client
         self._router_capture_spec = (
             RouterCaptureSpec.from_checkpoint(model.weights_path)
@@ -910,7 +924,7 @@ class VLLMGenerationEngine:
             "--tokenizer",
             # DeepSeek-V4.1 hashes its Engram n-grams over the rollout checkout's
             # compressed token map; one tokenizer serves both sides here.
-            self._rollout_dir if self._rollout_model.family == "deepseek_v41"
+            self._rollout_dir if self._rollout_model.family == "deepseek_v41" and self._unified_execution is None
             else self._model.tokenizer_path,
             # (V4-Flash ships a standard tokenizer; the model dir serves both.)
             "--tensor-parallel-size",
@@ -972,11 +986,13 @@ class VLLMGenerationEngine:
         command = []
         if self._rollout_model.family == "qwen3_5":
             command.append("--language-model-only")
-        if self._rollout_model.family in ("deepseek_v41", "deepseek_v4"):
+        if self._rollout_model.family in ("deepseek_v41", "deepseek_v4") and self._unified_execution is None:
             # Text-only RL: skip the vision tower and multimodal warmup.
             command.append("--language-model-only")
-        if self._rollout_model.family == "deepseek_v41":
+        if self._rollout_model.family == "deepseek_v41" and self._unified_execution is None:
             command.extend(("--engram-config", json.dumps(engram_config(self._config))))
+        if self._unified_execution is not None and self._shutdown_timeout:
+            command.extend(("--shutdown-timeout", str(self._shutdown_timeout)))
         for key, default in (
             ("trust_remote_code", True),
             ("enable_expert_parallel", False),
@@ -1024,6 +1040,17 @@ class VLLMGenerationEngine:
         server_environment.pop("HYPER_RL_UNIFIED_EXECUTION", None)
         if self._unified_execution is not None:
             server_environment["HYPER_RL_UNIFIED_EXECUTION"] = "1"
+            if self._rollout_model.family == "deepseek_v41":
+                from hyper_rl.config.deepseek_v41 import isolate_rollout_vendor
+
+                from hyper_rl.unified_execution.models.deepseek_v41.shared_engram import DIRECTORY_ENV
+
+                isolate_rollout_vendor(server_environment)
+                server_environment.pop(DIRECTORY_ENV, None)
+                if self._config.get("_engram_directory"):
+                    server_environment[DIRECTORY_ENV] = self._config["_engram_directory"]
+            if self._shutdown_timeout:
+                server_environment.setdefault("VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", "30")
         server_environment.update(
             {
                 "ASCEND_RT_VISIBLE_DEVICES": str(visible_devices),
@@ -1098,6 +1125,7 @@ class VLLMGenerationEngine:
             self._model.name,
             request_timeout=float(self._config.get("request_timeout", 600)),
             router_capture_spec=self._router_capture_spec,
+            shutdown_timeout=self._shutdown_timeout,
         )
         try:
             client.wait_ready(float(self._config.get("startup_timeout", 300)))

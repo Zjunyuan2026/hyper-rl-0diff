@@ -126,7 +126,7 @@ Use `--train.max_steps=1` for a one-step smoke run. See the [GSM8K guide](exampl
 | Python code | [Code generation and grading](examples/code/README.md) |
 | SWE-Smith | [Repository agents](examples/swe_smith/README.md) |
 | OPD/MOPD | [Teacher-guided training](examples/distillation/README.md) |
-| Consistency | [Train/rollout probability checks](examples/consistency/README.md) |
+| Consistency | [Model recipes](hyper_rl/unified_execution/README.md) · [Numerical consistency and graph execution](hyper_rl/unified_execution/docs/architecture.md) · [Qwen3 examples](examples/consistency/README.md) |
 
 ---
 

@@ -113,27 +113,31 @@ train:
     enabled: false
     min_gradient_norm: 0.0
     require_mixed_rewards: false
+  world_size: 8
   accelerator:
-    dp_replicate: 1
-    dp_shard: 8
-    tp: 1
-    ep: 1
-    edp_shard: 1
+    tp_size: 1
+    cp_size: 1
+    ep_size: 1
+    vp_size: 1  # Engram row owners for the optional ascend_bf16 training backend.
+    pp_size: 1
     sequence_parallel: false
     loss_parallel: false
-    cp: 1
-    pp: 1
+  fsdp_config:
+    dp_shard_size: 8
+    edp_shard_size: 1
+    vdp_shard_size: 1
     reshard_after_forward: true
     comm_fusion: true
-    cpu_offload: false
-    activation_checkpoint: full
-    reference_cpu_offload: true
-    offload_during_rollout: true
+    enable_offload: false
+    mix_precision:
+      param_dtype: bfloat16
+      reduce_dtype: float32
+      output_dtype: null
   mixed_precision:
     enabled: true
-    param_dtype: bfloat16
-    reduce_dtype: float32
-    output_dtype: null
+  activation_checkpoint: full
+  reference_cpu_offload: true
+  offload_during_rollout: true
   optimizer:
     lr: 1.0e-05
     lr_min: 0.0
@@ -194,7 +198,7 @@ train:
     replace:
       kind: method
       implementation:
-        _target_: hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_parallel.deepseek_v41_ep_compute_fn
+        _target_: hyper_parallel.models.deepseek_v41.deepseek_v41_spec.deepseek_v41_ep_compute_fn
         use_grouped_gemm: false
 logging:
   backends:

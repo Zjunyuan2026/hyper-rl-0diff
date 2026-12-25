@@ -8,6 +8,7 @@ Paths below are relative to `` unless prefixed with `hyper_parallel/` or `tests/
 | Area | Code or entry | Contract |
 | --- | --- | --- |
 | Configuration and CLI | `hyper_rl/config/validate.py`, `hyper_rl/config/loader.py`, `scripts/train_rl.py` | [Runtime architecture](../../../docs/architecture.md) |
+| Compute and storage meshes | `hyper_rl/config/parallel.py`, `hyper_rl/config/resolve.py` | [HP layout and batch sizes](../../../docs/architecture.md#compute-and-storage-meshes) |
 | Synchronous roles and orchestration | `hyper_rl/trainer/build.py`, `hyper_rl/trainer/sync.py`, `hyper_rl/workers/engine/model.py` | [Training step](../../../docs/architecture.md#一个训练步) |
 | Asynchronous orchestration | `hyper_rl/async_runtime/`, `examples/fully_async/launch.py` | [Rayless GRPO](../../../docs/architecture.md#rayless-asynchronous-grpo) |
 | Colocated async orchestration | `hyper_rl/trainer/colocate_async.py`, `colocate_async_rollouter.py`, `hyper_rl/utils/monitoring/colocate_async_metrics.py` | [Colocated contract](../../../docs/architecture.md#共卡异步-grpo); independent entry, reused producer/protocol/partial service; eight-card GSM8K/Search execution verified; quality/long-run acceptance pending |

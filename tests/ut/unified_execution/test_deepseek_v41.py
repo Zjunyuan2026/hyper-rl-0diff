@@ -14,6 +14,8 @@
 # ============================================================================
 """CPU checks for independent DeepSeek-V4.1 roles and shared operator selection."""
 
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,25 +23,36 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from safetensors.torch import save_file
 
 from hyper_parallel.components.ops import ops
 from hyper_rl.unified_execution.contract import validate_unified_config
 from hyper_rl.unified_execution.models import get_model_family, model_families, resolve_runtime_symbol
+from hyper_rl.unified_execution.models.deepseek_v41.engram import publication_state
+from hyper_rl.unified_execution.models.deepseek_v41.host_lookup import SharedEngram
+from hyper_rl.unified_execution.models.deepseek_v41.shared_engram import (
+    DIRECTORY_ENV, SharedTables, create_shared_tables, include_export_tables, table_digest,
+)
+from hyper_rl.unified_execution.models.deepseek_v41.rollout import (
+    HyperParallelDeepseekV41ForCausalLM, incremental_config,
+)
 from hyper_rl.unified_execution.models.deepseek_v41.training import response_log_probs
-from hyper_rl.unified_execution.models.deepseek_v41.rollout import HyperParallelDeepseekV41ForCausalLM, incremental_config
+from hyper_rl.unified_execution.ops.attention.paged_indexer import PagedIndexer, verify_indexer_order
+from hyper_rl.unified_execution.ops.attention.paged_sparse_mla import KVPages
 from tests.support.deepseek_v41 import fused_recipe, tiny_recipe
 
 
 class TestModelRegistration(unittest.TestCase):
-    """The existing distributed worker payload stays restricted to supported families."""
+    """HP checkpoint workers and GQA workers share the registry."""
 
     def test_scope(self):
-        """The in-process model does not inherit GQA or distributed worker assumptions."""
+        """The HP checkpoint does not inherit the Trainer GQA payload contract."""
         family = get_model_family("deepseek_v41")
-        self.assertNotIn(family, model_families())
+        self.assertIn(family, model_families())
+        self.assertTrue(family.uses_hp_checkpoint)
         self.assertIsNone(family.gqa_factory)
         self.assertEqual(family.vllm_architecture, HyperParallelDeepseekV41ForCausalLM.__name__)
-        with self.assertRaisesRegex(ValueError, "single-process"):
+        with self.assertRaisesRegex(ValueError, "HP checkpoint"):
             validate_unified_config({"model": {"name": family.model_type}, "train": {}, "rollout": {},
                                      "consistency": {"schema_version": 1, "mode": "architecture"}})
 
@@ -106,8 +119,6 @@ class TestDeepseekV41(unittest.TestCase):
     @patch("hyper_rl.unified_execution.ops.attention.paged_indexer._load_indexer_op")
     def test_tied_indexer_guard(self, load, dense):
         """The winning 512 IDs must be the latest logical positions in both layouts."""
-        from hyper_rl.unified_execution.ops.attention.paged_indexer import verify_indexer_order
-
         selected = torch.arange(130, 642, dtype=torch.int32).view(1, 1, -1)
         dense.return_value = selected
         load.return_value.return_value = (selected.flip(-1), None)
@@ -118,19 +129,23 @@ class TestDeepseekV41(unittest.TestCase):
             self.assertEqual(call.kwargs["layout_k"], "PA_BBND")
             self.assertEqual(call.kwargs["seqused_k"].tolist(), [642])
             self.assertEqual(call.args[1].size(1), 128 // ratio)
+            keys = call.args[1]
+            self.assertEqual(keys.stride(0), 82048 if ratio == 1 else 65536)
+            self.assertEqual(keys.storage_offset(), 65536 // ratio)
+            self.assertTrue(torch.all(keys == 0))
+            # Simulate an Arch22 kernel that ignores the actual distance between pages.
+            compact = keys.as_strided(keys.shape, keys.contiguous().stride())
+            self.assertTrue(torch.any(compact > 0))
         for bad_dense in (False, True):
             wrong = selected - 130
             dense.return_value = wrong if bad_dense else selected
             load.return_value.return_value = (selected if bad_dense else wrong, None)
-            with self.assertRaisesRegex(RuntimeError, "arch22-indexer-topk"):
+            with self.assertRaisesRegex(RuntimeError, "indexer-topk"):
                 verify_indexer_order(torch.device("cpu"), 8)
 
     @patch("hyper_rl.unified_execution.ops.attention.paged_indexer._load_indexer_op")
     def test_strided_paged_indexer(self, load):
-        """Consume the original Index K view and preserve C2 residuals and right padding."""
-        from hyper_rl.unified_execution.ops.attention.paged_indexer import PagedIndexer
-        from hyper_rl.unified_execution.ops.attention.paged_sparse_mla import KVPages
-
+        """Read the original Index K storage and preserve C2 residuals and right padding."""
         storage = torch.zeros(11, 64 * 640, dtype=torch.bfloat16)
         keys = storage[:, 64 * 512:].view(11, 64, 1, 128)
         table = torch.arange(9, dtype=torch.int32).flip(0).repeat(2, 1)
@@ -167,9 +182,125 @@ class TestDeepseekV41(unittest.TestCase):
         for values in (current, old):
             self.assertTrue(torch.equal(values.view(torch.int32), expected.view(torch.int32)))
         (-current.mean()).backward()
-        for parameter in (self.actor.model.layers[2].self_attn.q_b_proj.weight, self.actor.lm_head.weight):
+        engram = self.actor.model.layers[1].engram
+        self.assertFalse(engram.embed.weight.requires_grad)
+        self.assertIsNone(engram.embed.weight.grad)
+        for parameter in (self.actor.model.layers[2].self_attn.q_b_proj.weight, self.actor.lm_head.weight,
+                          engram.wkv.weight, engram.q_weight, engram.k_weight):
+            self.assertTrue(parameter.requires_grad)
             self.assertTrue(torch.isfinite(parameter.grad).all())
             self.assertGreater(float(parameter.grad.norm()), 0)
+
+    def _stage_tables(self):
+        path = Path(self.recipe["engram_assets_path"]).parent
+        (path / "config.json").write_text(json.dumps({
+            "v41_engram_assets_path": str(self.recipe["engram_assets_path"]),
+        }), encoding="utf-8")
+        save_file(self.actor.state_dict(), path / "model.safetensors")
+        directory = create_shared_tables(str(path))
+        self.addCleanup(directory.cleanup)
+        return SharedTables(directory.name)
+
+    def test_shared_training_rows_and_export(self):
+        """The HP gate, WKV and trainable gradients survive externalizing the table."""
+        tables = self._stage_tables()
+        source = self.actor.model.layers[1].engram
+        name = "model.layers.1.engram.embed.weight"
+        replacement = SharedEngram(source, tables.view(name), mesh=None, rollout=False)
+        ids = torch.randint(4, 64, (1, 12))
+        hidden = torch.randn(1, 12, source.hc_mult, source.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+        inputs = (hidden, source.wkv.weight, source.q_weight, source.k_weight)
+        reference = source(hidden, ids)
+        expected = torch.autograd.grad(reference.float().sum(), inputs)
+        self.actor.model.layers[1].engram = replacement
+        self.actor.shared_engram = tables
+        actual = replacement(hidden, ids)
+        self.assertTrue(torch.equal(actual, reference))
+        for grad, target in zip(torch.autograd.grad(actual.float().sum(), inputs), expected, strict=True):
+            self.assertTrue(torch.equal(grad, target))
+        self.assertEqual(table_digest(self.actor), tables.digest)
+        self.assertNotIn(name, self.actor.state_dict())
+        self.assertNotIn(name, dict(self.actor.named_parameters()))
+        with include_export_tables(self.actor):
+            self.assertTrue(torch.equal(self.actor.state_dict()[name], source.embed.weight))
+        self.assertNotIn(name, self.actor.state_dict())
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with include_export_tables(self.actor):
+                raise RuntimeError("abort")
+        self.assertNotIn(name, self.actor.state_dict())
+
+    def test_shared_table_staging_contract(self):
+        """The external BF16 backing rejects noncanonical names and implicit precision conversion."""
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            (path / "config.json").write_text("{}", encoding="utf-8")
+            name = "model.layers.1.engram.embed.weight"
+            save_file({"other." + name: torch.ones(2, 4, dtype=torch.bfloat16)}, path / "model.safetensors")
+            with self.assertRaisesRegex(ValueError, "canonical HP"):
+                create_shared_tables(root)
+            save_file({name: torch.ones(2, 4)}, path / "model.safetensors")
+            with self.assertRaisesRegex(ValueError, "BF16"):
+                create_shared_tables(root)
+
+    def test_shared_replica_publication(self):
+        """A worker can join late, requiring the original header but no mutable embedding destination."""
+        tables = self._stage_tables()
+        key = "model.layers.1.engram.embed.weight"
+        state = self.actor.state_dict()
+        with patch.dict(os.environ, {DIRECTORY_ENV: str(tables.root)}):
+            worker = HyperParallelDeepseekV41ForCausalLM(vllm_config=self.settings)
+        with self.assertRaisesRegex(ValueError, "Incomplete initial Engram"):
+            worker.load_weights(publication_state(state).items())
+        with self.assertRaisesRegex(ValueError, "Invalid shared"):
+            worker.load_weights([(key, state[key].float())])
+        worker.load_weights(state.items())
+        self.assertNotIn(key, worker.hp.state_dict())
+        self.assertTrue(torch.equal(worker.hp.model.layers[1].engram.embed.tensor, state[key]))
+        worker.load_weights(publication_state(state).items())
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            worker.load_weights(state.items())
+
+    def test_shared_table_identity(self):
+        """Verify physical identity when reopening the mapping and include hash assets in the resume key."""
+        tables = self._stage_tables()
+        key = "model.layers.1.engram.embed.weight"
+        held = tables.view(key)
+        path = tables.root / key
+        path.rename(tables.root / "old")
+        path.write_bytes(b"x" * held.nbytes)
+        with self.assertRaisesRegex(RuntimeError, "storage changed"):
+            tables.view(key)
+        self.assertTrue(torch.equal(held, self.actor.state_dict()[key]))
+        self.assertEqual(self._stage_tables().digest, tables.digest)
+        assets = Path(self.recipe["engram_assets_path"])
+        layout = json.loads(assets.read_text(encoding="utf-8"))
+        layout["pad_token_id"] += 1
+        assets.write_text(json.dumps(layout), encoding="utf-8")
+        self.assertNotEqual(self._stage_tables().digest, tables.digest)
+
+    def test_frozen_table_lifetime(self):
+        """Initial load requires the table. First warmup retains it across simulated Level 2 discards."""
+        self.settings.model_config.enable_sleep_mode = True
+        worker = HyperParallelDeepseekV41ForCausalLM(vllm_config=self.settings)
+        state = self.actor.state_dict()
+        online = publication_state(state)
+        name = "model.layers.1.engram.embed.weight"
+        self.assertEqual(state.keys() - online.keys(), {name})
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            worker.load_weights(online.items())
+        worker.load_weights(state.items())
+        pooled = worker.hp.state_dict()
+        ids = torch.tensor([4, 5])
+        with torch.no_grad():
+            expected = worker(ids, torch.arange(2)).clone()
+            ptr = worker.hp.state_dict()[name].data_ptr()
+            self.assertNotEqual(ptr, pooled[name].data_ptr())
+            for value in pooled.values():
+                value.zero_()
+            worker.load_weights(online.items())
+            self.assertTrue(torch.equal(worker.hp.state_dict()[name], state[name]))
+            self.assertTrue(torch.equal(worker(ids, torch.arange(2)), expected))
+            self.assertEqual(worker.hp.state_dict()[name].data_ptr(), ptr)
 
     def test_reject_incomplete_update_and_reset_prefix(self):
         """Reject incomplete state before copying and invalidate old history on publication."""
@@ -181,9 +312,49 @@ class TestDeepseekV41(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             self.worker.load_weights([("lm_head.weight", weights["lm_head.weight"])])
         self.assertTrue(torch.equal(head, self.worker.hp.lm_head.weight))
-        self.worker.load_weights(weights.items())
+        self.worker.load_weights(publication_state(weights).items())
         with self.assertRaisesRegex(ValueError, "prefix"):
             self.worker(ids, torch.arange(2, 4))
+
+    def test_bucket_publication(self):
+        """Receive master parameters without reallocating a captured replica or exposing partial state."""
+        worker = self.worker
+        worker.incremental = Mock()
+        worker._prefix_cache = True
+        worker.verify_numerical_policy = Mock()
+        before = {k: v.data_ptr() for k, v in worker.hp.state_dict().items()}
+        state = {k: v.clone() for k, v in worker.hp.state_dict().items()}
+        entries = list(publication_state(state).items())
+        name, tensor = next((k, t) for k, t in entries if t.dtype == torch.bfloat16)
+        worker.begin_weight_update()
+        with self.assertRaisesRegex(RuntimeError, "idle"):
+            worker.begin_weight_update()
+        with self.assertRaisesRegex(ValueError, "dtype"):
+            worker.load_weights([(name, tensor.half())])
+        master = -tensor.float()
+        worker.load_weights([(name, master)])
+        master.zero_()
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            worker.load_weights([(name, tensor)])
+        with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+            worker.finish_weight_update()
+        worker.incremental.reset.assert_not_called()
+        table = "model.layers.1.engram.embed.weight"
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            worker.load_weights([(table, torch.zeros_like(state[table]))])
+        projection = "model.layers.1.engram.wkv.weight"
+        worker.load_weights((k, v) for k, v in entries if k not in (name, projection))
+        with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+            worker.finish_weight_update()
+        worker.load_weights([(projection, -state[projection])])
+        worker.finish_weight_update()
+        worker.incremental.reset.assert_called_once()
+        self.assertTrue(torch.equal(worker.hp.state_dict()[name], -tensor))
+        self.assertTrue(torch.equal(worker.hp.state_dict()[projection], -state[projection]))
+        self.assertTrue(torch.equal(worker.hp.state_dict()[table], state[table]))
+        self.assertEqual(before, {k: v.data_ptr() for k, v in worker.hp.state_dict().items()})
+        with self.assertRaisesRegex(RuntimeError, "Incomplete"):
+            worker.finish_weight_update()
 
     def test_reference_model(self):
         """At a full tile, compare against unmodified HP with identical state and no layout padding."""
@@ -198,6 +369,42 @@ class TestDeepseekV41(unittest.TestCase):
         # preservation of the native formula. Actor/rollout comparisons stay exact.
         torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.002)
 
+    def test_full_graph_admission(self):
+        """Full Decode requires DP=EP, CANN and no nested MoE capture."""
+        config = self.settings
+        hf = config.model_config.hf_config
+        config.model_config.enforce_eager = False
+        config.scheduler_config.max_num_batched_tokens = 129
+        config.compilation_config = SimpleNamespace(
+            mode=0, cudagraph_mode=SimpleNamespace(name="FULL_DECODE_ONLY"), cudagraph_num_of_warmups=1,
+        )
+        hf.unified_incremental = True
+        hf.hp_recipe = dict(self.recipe, fusion_backend="ascend_bf16", attention_backend="ascend_paged_bf16",
+                            indexer_backend="cann", swa_backend="aligned")
+        for owner, key, value in ((config.compilation_config, "mode", 3),
+                                  (config.compilation_config.cudagraph_mode, "name", "FULL"),
+                                  (config.compilation_config, "cudagraph_num_of_warmups", 0),
+                                  (config.parallel_config, "data_parallel_size", 2),
+                                  (hf, "moe_graph_sizes", [1, 2]), (hf, "unified_incremental", False)):
+            with self.subTest(key=key), patch.object(owner, key, value, create=True):
+                with self.assertRaisesRegex(ValueError, "FULL_DECODE_ONLY|MoE graph"):
+                    HyperParallelDeepseekV41ForCausalLM(vllm_config=config)
+        hf.hp_recipe["config"].update(swiglu_limit=10., num_experts_per_tok=6)
+        config.parallel_config.data_parallel_size = 2
+        for backend in ("mc2", "cann_megamoe"):
+            hf.moe_backend = backend
+            with patch("hyper_rl.unified_execution.models.deepseek_v41.rollout.ExpertParallel",
+                       side_effect=RuntimeError("initialize EP group")) as init:
+                with self.assertRaisesRegex(RuntimeError, "initialize EP group"):
+                    HyperParallelDeepseekV41ForCausalLM(vllm_config=config)
+                init.assert_called_once_with(config, backend, hf.hp_recipe)
+                with patch.object(config.parallel_config, "tensor_parallel_size", 2, create=True):
+                    with self.assertRaisesRegex(ValueError, "TP=1"):
+                        HyperParallelDeepseekV41ForCausalLM(vllm_config=config)
+        hf.hp_recipe["indexer_backend"] = "native"
+        with self.assertRaisesRegex(ValueError, "CANN"):
+            HyperParallelDeepseekV41ForCausalLM(vllm_config=config)
+
     def test_contract(self):
         """Reject ambiguous inputs, unsupported scheduling and numerical policy drift."""
         with self.assertRaisesRegex(ValueError, "nonempty"):
@@ -210,6 +417,20 @@ class TestDeepseekV41(unittest.TestCase):
         ops.set_backends({})
         with self.assertRaisesRegex(RuntimeError, "selection changed"):
             self.worker(torch.tensor([4]), torch.tensor([0]))
+
+    def test_local_expert_topology(self):
+        """Independent DP requires paged scheduling and explicit sharding for EP."""
+        parallel = self.settings.parallel_config
+        parallel.world_size = parallel.data_parallel_size = 2
+        with self.assertRaisesRegex(ValueError, "prefix replay"):
+            HyperParallelDeepseekV41ForCausalLM(vllm_config=self.settings)
+        self.settings.model_config.hf_config.unified_incremental = True
+        for key in ("enable_expert_parallel", "tensor_parallel_size", "prefill_context_parallel_size",
+                    "pipeline_parallel_size", "decode_context_parallel_size"):
+            setattr(parallel, key, True if key == "enable_expert_parallel" else 2)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "local experts"):
+                HyperParallelDeepseekV41ForCausalLM(vllm_config=self.settings)
+            delattr(parallel, key)
 
     def test_attention_backend_admission(self):
         """Both roles default to HP and reject an inadmissible explicit selection."""

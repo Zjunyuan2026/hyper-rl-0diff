@@ -29,12 +29,14 @@ from transformers import Qwen3Config
 
 from hyper_parallel.components.parallelism_invariant.utils import batch_invariant as level3
 from hyper_parallel.models.replacement import module_replacement
+from hyper_rl.config.loader import load_config
 from hyper_rl.unified_execution import batch_invariant as bi
 from hyper_rl.unified_execution.contract import build_unified_payload, fingerprint, parse_unified_payload
 from hyper_rl.unified_execution.execution_plan import EXPERTS_TARGET
 from hyper_rl.unified_execution.vllm.model_builder import build_inference_model
 from hyper_rl.unified_execution.models.structure import capture_training_structure
 from hyper_rl.unified_execution.vllm.parallel_context import build_parallel_context
+from tests.support.repo_paths import repo_root
 
 
 def _expert_plan():
@@ -89,6 +91,46 @@ def _tiny_config() -> Qwen3Config:
 
 class TestUnifiedExecutionContract(unittest.TestCase):
     """Serialization cannot silently alter the Actor's computation selection."""
+
+    def test_examples_share_worker_contract(self) -> None:
+        """All three public recipes round-trip through the same model and component identity."""
+        folder = repo_root(__file__) / "examples/gsm8k/configs"
+        for filename, family, backend in (
+            ("qwen3_4b_gsm8k_unified_50step", "qwen3", "none"),
+            ("qwen3_30b_a3b_gsm8k_unified_16npu", "qwen3_moe", "all_gather"),
+            ("deepseek_v41_unified_8npu", "deepseek_v41", "mc2"),
+        ):
+            with self.subTest(family=family):
+                config = load_config(str(folder / f"{filename}.yaml"), [])
+                payload = build_unified_payload(config)
+                self.assertEqual(parse_unified_payload(payload), payload)
+                self.assertEqual(payload["model_family"], family)
+                self.assertEqual(payload["moe_backend"], backend)
+                self.assertEqual(payload["training_parallelism"]["cp"], config["train"]["accelerator"]["cp_size"])
+                with self.assertRaisesRegex(ValueError, "moe_backend"):
+                    build_unified_payload({**config, "consistency": {**config["consistency"], "moe_backend": "bad"}})
+
+    def test_split_return_needs_replicated_rows(self) -> None:
+        """Recomputing the fingerprint cannot make an invalid EP topology executable."""
+        config = _config()
+        config["model"]["name"] = "qwen3_moe"
+        config["train"]["plan_overrides"] = _expert_plan()
+        config["rollout"]["vllm"].update(tensor_parallel_size=2, data_parallel_size=2, expert_parallel_size=4)
+        payload = build_unified_payload(config)
+        self.assertEqual(payload["moe_backend"], "all_gather")
+        config["consistency"]["moe_backend"] = "all_gather_rs"
+        split = build_unified_payload(config)
+        self.assertEqual(parse_unified_payload(split), split)
+        self.assertNotEqual(split["plan_fingerprint"], payload["plan_fingerprint"])
+        split["parallelism"]["sequence_parallel"] = True
+        del split["plan_fingerprint"]
+        split["plan_fingerprint"] = fingerprint(split)
+        with self.assertRaisesRegex(ValueError, "TP replica"):
+            parse_unified_payload(split)
+        for tp, ep in ((1, 2), (2, 2), (4, 2)):
+            config["rollout"]["vllm"].update(tensor_parallel_size=tp, expert_parallel_size=ep)
+            with self.assertRaisesRegex(ValueError, "TP replica"):
+                build_unified_payload(config)
 
     def test_v4_selection_is_shared_and_fingerprinted(self) -> None:
         config = _config()
@@ -164,7 +206,7 @@ class TestParallelContract(unittest.TestCase):
         return {
             "consistency": {"schema_version": 1, "mode": "architecture"},
             "model": {"name": "qwen3"},
-            "train": {"accelerator": {"tp": 2, "cp": 1, "pp": 1, "sequence_parallel": True},
+            "train": {"accelerator": {"tp_size": 2, "cp_size": 1, "pp_size": 1, "sequence_parallel": True},
                       "plan_overrides": [{"match": "*.mlp.down_proj", "params": {"weight": [None, "tp"]}}]},
             "rollout": {"vllm": {"enforce_eager": True}},
         }
@@ -172,11 +214,11 @@ class TestParallelContract(unittest.TestCase):
     def test_explicit_inference_topology_does_not_mutate_training_topology(self) -> None:
         """Explicit CP/PP=1 permits a different training topology without claiming parity."""
         config = self._config()
-        config["train"]["accelerator"].update(pp=2)
+        config["train"]["accelerator"].update(pp_size=2)
         config["rollout"]["vllm"].update(tensor_parallel_size=4, context_parallel_size=1,
                                        pipeline_parallel_size=1, sequence_parallel=False)
         payload = parse_unified_payload(build_unified_payload(config))
-        self.assertEqual(payload["training_parallelism"], config["train"]["accelerator"])
+        self.assertEqual(payload["training_parallelism"], {"tp": 2, "cp": 1, "pp": 2, "sequence_parallel": True})
         self.assertEqual(payload["parallelism"], {"tp": 4, "cp": 1, "pp": 1, "sequence_parallel": False})
         tampered = copy.deepcopy(payload)
         tampered["parallelism"]["tp"] = 8

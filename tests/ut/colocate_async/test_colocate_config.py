@@ -43,7 +43,7 @@ def recipe() -> dict:
                              "tensor_parallel_size": 2, "enforce_eager": True}},
         "agentic": {"runner": "internal", "max_turns": 1, "interaction_mode": "single_turn"},
         "train": {"response_mini_batch_size": 2, "micro_batch_size": 1,
-                  "accelerator": {"dp_shard": 2, "cpu_offload": True}},
+                  "world_size": 2, "accelerator": {}, "fsdp_config": {"dp_shard_size": 2, "enable_offload": True}},
         "colocate_async": {"groups_per_dp_rank": 1},
     }
 
@@ -154,7 +154,7 @@ class TestColocateConfig(unittest.TestCase):
                     config["model"].update(weights_path=str(directory), tokenizer_path=str(directory))
                     config["data"].update(train_path=str(directory / "data.parquet"),
                                           test_path=str(directory / "data.parquet"))
-                    world = config["train"]["accelerator"]["dp_shard"]
+                    world = config["train"]["world_size"]
                     environment = {"ASCEND_RT_VISIBLE_DEVICES": ",".join(map(str, range(world))),
                                    "WORLD_SIZE": str(world), "LOCAL_WORLD_SIZE": str(world)}
                     with patch.dict(os.environ, environment), patch(

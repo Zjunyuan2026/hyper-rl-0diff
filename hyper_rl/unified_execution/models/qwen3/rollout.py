@@ -28,6 +28,13 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
 from hyper_parallel.components.modules.attention.grouped_query_attention.grouped_query_attention import (
     GroupedQueryAttentionModule,
 )
+from hyper_parallel.components.ops.factory import _select_for_call, ops
+from hyper_parallel.components.ops.impl.grouped_matmul import GROUPED_MATMUL
+from hyper_parallel.components.ops.impl.moe_token_permute import MOE_TOKEN_PERMUTE
+from hyper_parallel.components.ops.impl.moe_token_unpermute import MOE_TOKEN_UNPERMUTE
+from hyper_parallel.components.ops.impl.rms_norm import RMS_NORM
+from hyper_parallel.components.ops.impl.rope import ROPE
+from hyper_parallel.components.ops.impl.swiglu import SWIGLU
 from hyper_parallel.components.parallelism_invariant.row_parallel_linear import pik_linear_inference
 from hyper_parallel.core.dtensor.dtensor import DTensor, distribute_tensor
 from hyper_parallel.core.dtensor.placement_types import Replicate
@@ -47,6 +54,25 @@ from hyper_rl.unified_execution.vllm.parallel_context import build_parallel_cont
 from hyper_rl.unified_execution.vllm.weight_loader import LogicalWeightLoader
 
 logger = logging.getLogger(__name__)
+
+
+def resolve_graph_ops(device: torch.device, *, local_experts: bool) -> None:
+    """Resolve HP's device-specific lazy imports before Dynamo traces the decoder.
+
+    Use the same selector as HP forward, including its current backend policy.
+    Distributed experts run behind a torch.library boundary and resolve their own operations.
+    """
+    # HP records used backends in a separate dictionary during tracing. Dynamo
+    # treats that write as a possible alias of MappingProxyType on the next
+    # layer. Give this inference worker a private copy of the same selections.
+    # HP set_backends replaces the complete state, including this snapshot.
+    state = ops._state
+    state.selections = ops.get_backends()
+    specs = [RMS_NORM, ROPE]
+    if local_experts:
+        specs.extend((MOE_TOKEN_PERMUTE, GROUPED_MATMUL, SWIGLU, MOE_TOKEN_UNPERMUTE))
+    for spec in specs:
+        _select_for_call(spec, device=device)
 
 
 def optimize_rollout_projections(model: nn.Module) -> None:
@@ -77,7 +103,7 @@ class Qwen3RolloutModel(nn.Module):
         if not vllm_config.model_config.enforce_eager and payload["attention_backend"] != "flash_attention_npu_v4":
             raise ValueError("Unified Qwen3 graph execution requires FlashAttention NPU V4")
         family = get_model_family(vllm_config.model_config.hf_config.model_type)
-        if family.model_type != payload.get("model_family", "qwen3"):
+        if family.model_type != payload["model_family"]:
             raise ValueError("Worker model family differs from the unified contract")
 
         # Create ownership/transport groups before model sharding and graph registration.
@@ -93,7 +119,9 @@ class Qwen3RolloutModel(nn.Module):
             if self.parallel_context.ep_size == 1:
                 bind_native_unpermute(hp_model)
             else:
-                self.expert_backend = register_expert_backend(hp_model, vllm_config, self.parallel_context, prefix)
+                self.expert_backend = register_expert_backend(
+                    hp_model, vllm_config, self.parallel_context, prefix, payload["moe_backend"],
+                )
 
         self.unified_structure_report = capture_training_structure(hp_model, payload, inference=True)
         expected = payload.get("training_structure")
@@ -103,6 +131,8 @@ class Qwen3RolloutModel(nn.Module):
         if self.unified_numeric_policy is not None:
             optimize_rollout_projections(hp_model)
 
+        if not vllm_config.model_config.enforce_eager:
+            resolve_graph_ops(next(hp_model.parameters()).device, local_experts=payload["moe_backend"] == "local")
         self.config = hp_model.config
         self.model = hp_model.model
         self.lm_head = hp_model.lm_head

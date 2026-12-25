@@ -8,6 +8,10 @@ Use the paired native and unified runs to compare GSM8K reward, step time and ro
 
 ## DeepSeek V4.1 single-node tests
 
+The launcher sets `train.world_size` from training DP, TP and CP. Dense sharding defaults to training DP.
+Set `DP_SHARD_SIZE` to change storage independently. For example, DP2 TP1 CP4 allows `DP_SHARD_SIZE=8`
+without changing prompt counts. See [compute and storage meshes](../../docs/architecture.md#compute-and-storage-meshes).
+
 Run from the repository root. With the project test dependencies installed, the following checks cover topology,
 packed sequences, reload and diagnostics without an NPU, checkpoints or data.
 

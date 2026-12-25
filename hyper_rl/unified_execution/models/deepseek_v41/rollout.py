@@ -12,34 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Eager DS4.1 rollout using HP with prefix replay or vLLM-owned paged KV."""
+"""HP DS4.1 rollout with prefix replay, paged execution and optional vLLM Decode graphs."""
 
+import os
 from collections.abc import Iterable
 from typing import Any
 
 import torch
 from torch import nn
 
-from transformers import AutoConfig, PretrainedConfig
-
+from hyper_rl.unified_execution.batch_invariant import normalize_policy, verify_batch_invariant
+from hyper_rl.unified_execution.contract import parse_unified_payload
 from hyper_rl.unified_execution.models import get_model_family, resolve_runtime_symbol
+from hyper_rl.unified_execution.models.deepseek_v41.configuration import DeepseekV41ReplayConfig, register_checkpoint
+from hyper_rl.unified_execution.models.deepseek_v41.engram import publication_state, retain_engram_tables
 from hyper_rl.unified_execution.models.deepseek_v41.moe_graph import capture_moe_graphs, graph_sizes
 from hyper_rl.unified_execution.models.deepseek_v41.moe import ExpertParallel, validate_backend
+from hyper_rl.unified_execution.models.deepseek_v41.shared_engram import DIRECTORY_ENV, SharedTables
 
 
 _FAMILY = get_model_family("deepseek_v41")
 
 
-class DeepseekV41ReplayConfig(PretrainedConfig):
-    """Scheduler metadata with HP-specific sparse attention settings nested in hp_recipe."""
-
-    model_type = "hp_deepseek_v41"
-
-
 def register_replay(registry: Any) -> None:
-    """Register the in-process adapter without importing vLLM in the Actor."""
-    AutoConfig.register(DeepseekV41ReplayConfig.model_type, DeepseekV41ReplayConfig, exist_ok=True)
-    registry.register_model(_FAMILY.vllm_architecture, HyperParallelDeepseekV41ForCausalLM)
+    """Register the direct worker in each external-launcher process."""
+    register_checkpoint(registry, HyperParallelDeepseekV41ForCausalLM)
 
 
 def replay_config(recipe: dict[str, Any]) -> dict[str, Any]:
@@ -69,16 +66,30 @@ def incremental_config(recipe: dict[str, Any], *, moe_graph_sizes: tuple[int, ..
                 moe_graph_pad=moe_graph_pad, moe_backend=moe_backend)
 
 
-def reload_incremental_weights(engine: Any, actor: nn.Module) -> None:
-    """Publish a full in-process HP snapshot between requests, dropping old prefix pages first."""
-    if actor.unified_attention_backend != "ascend_paged_bf16":
-        raise ValueError("Expected the same paged BF16 backend on both roles")
+def _evict_prefixes(engine: Any) -> None:
     if not engine.reset_prefix_cache():
         raise RuntimeError("Could not evict old DS4.1 prefixes before publication")
-    state = actor.state_dict()
-    indexer = actor.unified_indexer_backend
-    fusion = actor.unified_fusion_backend
-    swa = actor.unified_swa_backend
+
+
+def reload_incremental_weights(engine: Any, actor: nn.Module) -> None:
+    """Publish the mutable HP weights between requests, dropping old prefix pages first."""
+    if actor.unified_attention_backend != "ascend_paged_bf16":
+        raise ValueError("Expected the same paged BF16 backend on both roles")
+    _evict_prefixes(engine)
+    _load_state(engine, actor.state_dict(), actor.unified_indexer_backend, actor.unified_fusion_backend,
+                actor.unified_swa_backend)
+
+
+def reload_incremental_state(engine: Any, state: dict[str, torch.Tensor], *, indexer: str, fusion: str,
+                             swa: str) -> None:
+    """Install the mutable HP weights from a separate training process between rollout rounds."""
+    _evict_prefixes(engine)
+    _load_state(engine, state, indexer, fusion, swa)
+
+
+def _load_state(engine: Any, state: dict[str, torch.Tensor], indexer: str, fusion: str, swa: str) -> None:
+
+    state = publication_state(state)
 
     def load(worker):
         if worker.incremental is None:
@@ -104,15 +115,28 @@ class HyperParallelDeepseekV41ForCausalLM(nn.Module):
         model = vllm_config.model_config
         scheduler = vllm_config.scheduler_config
         parallel = vllm_config.parallel_config
-        if not model.enforce_eager or model.dtype != torch.bfloat16 or vllm_config.quant_config is not None:
-            raise ValueError("DS4.1 requires eager, unquantized BF16 execution")
+        if model.dtype != torch.bfloat16 or vllm_config.quant_config is not None:
+            raise ValueError("DS4.1 requires unquantized BF16 execution")
         incremental = getattr(model.hf_config, "unified_incremental", False)
         backend = getattr(model.hf_config, "moe_backend", "local")
         validate_backend(backend, model.hf_config.hp_recipe)
-        if ((backend == "local" and (parallel.world_size != 1 or getattr(parallel, "data_parallel_size", 1) != 1))
-                or (not incremental and (scheduler.max_num_seqs != 1 or backend != "local"))
-                or vllm_config.speculative_config is not None):
-            raise ValueError("DS4.1 requires one device or explicit incremental EP, supported requests, no speculation")
+        dp = getattr(parallel, "data_parallel_size", 1)
+        contract = getattr(model.hf_config, "hyper_rl_unified_execution", None)
+        if contract is not None:
+            plan = parse_unified_payload(contract)
+            if (plan["model_family"] != _FAMILY.model_type or not incremental or plan["moe_backend"] != backend
+                    or plan["expert_parallelism"]["inference"] != dp or parallel.tensor_parallel_size != 1):
+                raise ValueError("DS4.1 worker checkpoint or EP layout differs from the unified contract")
+        if backend == "local" and (
+                parallel.world_size not in (1, dp) or getattr(parallel, "enable_expert_parallel", False)
+                or any(getattr(parallel, key, 1) != 1 for key in (
+                    "tensor_parallel_size", "pipeline_parallel_size", "decode_context_parallel_size",
+                    "prefill_context_parallel_size"))):
+            raise ValueError("DS4.1 local experts require replicated workers with TP=PP=CP=EP=1")
+        if not incremental and (scheduler.max_num_seqs != 1 or backend != "local" or dp != 1):
+            raise ValueError("DS4.1 prefix replay requires one device and one scheduled request")
+        if vllm_config.speculative_config is not None:
+            raise ValueError("DS4.1 does not support speculative decoding")
         if not incremental and vllm_config.cache_config.enable_prefix_caching:
             raise ValueError("DS4.1 prefix replay cannot reuse cached prefixes")
         self.capacity = model.max_model_len
@@ -122,24 +146,42 @@ class HyperParallelDeepseekV41ForCausalLM(nn.Module):
         if self._graph_sizes and (not incremental or recipe.get("fusion_backend") != "ascend_bf16"
                                   or self._graph_sizes[-1] > scheduler.max_num_batched_tokens):
             raise ValueError("MoE graph requires incremental fused BF16 and sizes within the scheduler token budget")
+        if not model.enforce_eager:
+            # Own exactly one capture boundary. No nested local MoE graphs or
+            # dense Index K materialization to the maximum context length.
+            compilation = vllm_config.compilation_config
+            if (not incremental or self._graph_sizes or getattr(parallel, "tensor_parallel_size", 1) != 1
+                    or (backend == "local") != (dp == 1)
+                    or recipe.get("fusion_backend") != "ascend_bf16"
+                    or recipe.get("attention_backend") != "ascend_paged_bf16"
+                    or recipe.get("indexer_backend") != "cann" or recipe.get("swa_backend") != "aligned"
+                    or compilation.cudagraph_mode.name != "FULL_DECODE_ONLY"
+                    or compilation.cudagraph_num_of_warmups < 1 or compilation.mode != 0):
+                raise ValueError("DS4.1 FULL_DECODE_ONLY requires TP=1, DP=EP, fused BF16, aligned SWA, CANN "
+                                 "Indexer, mode=0, warmup and no local MoE graphs")
         self._graph_config = vllm_config if self._graph_sizes else None
         self._moe_graphs = []
         if self.capacity != recipe["capacity"]:
             raise ValueError("vLLM max_model_len must match the Actor's DS4.1 capacity")
         builder = resolve_runtime_symbol(_FAMILY.builder_target)
         self.ep = None if backend == "local" else ExpertParallel(vllm_config, backend, recipe)
-        self.hp = builder(**recipe, device=vllm_config.device_config.device, rollout_experts=self.ep).eval()
+        directory = os.environ.get(DIRECTORY_ENV)
+        self._tables = SharedTables(directory) if directory else None
+        self.hp = builder(**recipe, device=vllm_config.device_config.device, rollout_experts=self.ep,
+                          shared_tables=self._tables).eval()
         self.config = self.hp.config
         self._tokens = None
         self.incremental = None
         self._prefix_cache = vllm_config.cache_config.enable_prefix_caching
+        self._pending: set[str] | None = None
         self._loaded = False
+        self._retain_engram = self._tables is None and getattr(model, "enable_sleep_mode", False)
         self._closed = False
         if incremental:
             # The replay baseline and CPU tests do not depend on the vLLM-Ascend extension.
             from hyper_rl.unified_execution.models.deepseek_v41.attention import IncrementalDecoder
 
-            self.incremental = IncrementalDecoder(vllm_config, self.hp)
+            self.incremental = IncrementalDecoder(vllm_config, self.hp, self.ep.schedule if self.ep else None)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Expose the embedding table for the text-only model interface."""
@@ -154,6 +196,10 @@ class HyperParallelDeepseekV41ForCausalLM(nn.Module):
             raise ValueError("DS4.1 accepts only token IDs")
         if input_ids is None or input_ids.ndim != 1 or input_ids.shape != positions.shape or not input_ids.numel():
             raise ValueError("Expected nonempty one-dimensional token IDs and positions")
+        if self._retain_engram:
+            # The first eager warmup runs outside the loader's disposable weights pool.
+            retain_engram_tables(self.hp)
+            self._retain_engram = False
         if self.incremental is not None:
             return self.incremental.forward(input_ids, positions)
         start = int(positions[0])
@@ -186,33 +232,82 @@ class HyperParallelDeepseekV41ForCausalLM(nn.Module):
             self._closed = True
             self.ep.close()
 
+    def verify_numerical_policy(self) -> dict[str, Any]:
+        """Report the worker's actual Level 3 state to the Trainer."""
+        policy = normalize_policy({})
+        return {"policy": policy, "state": verify_batch_invariant(policy)}
+
+    def begin_weight_update(self) -> None:
+        """Start an in-place publication while vLLM is paused with the prefix cache cleared."""
+        if self._closed or not self._loaded or self._pending is not None or self.incremental is None:
+            raise RuntimeError("DS4.1 publication requires a loaded, idle incremental worker")
+        self.verify_numerical_policy()
+        self._pending = set()
+
+    def finish_weight_update(self) -> None:
+        """Refresh derived tensors only after every mutable HP tensor has arrived."""
+        if self._pending is None or self._pending != publication_state(self.hp.state_dict()).keys():
+            raise RuntimeError("Incomplete DS4.1 bucket publication")
+        self._refresh()
+        self.verify_numerical_policy()
+        self._pending = None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]], *, prefix_reset: bool = False) -> set[str]:
-        """Accept one complete unsharded HP state with the original training names."""
+        """Load a full initial HP checkpoint or a complete-parameter bucket while paused."""
         if self._closed:
             raise RuntimeError("DS4.1 worker is closed")
-        if self._loaded and self._prefix_cache and not prefix_reset:
+        streaming = self._pending is not None
+        if self._loaded and self._prefix_cache and not (prefix_reset or streaming):
             raise RuntimeError("Use reload_incremental_weights to invalidate the vLLM prefix cache")
         state = {}
         expected = self.hp.state_dict()
+        if self._loaded:
+            expected = publication_state(expected)
+        external = self._tables.files if self._tables is not None and not self._loaded else {}
+        seen = set()
         for name, value in weights:
-            if name in state or name not in expected:
+            if name in external:
+                # The Trainer streamed these rows from the paired checkpoint before service startup.
+                if name in seen or value.dtype != torch.bfloat16 or list(value.shape) != external[name]["shape"]:
+                    raise ValueError(f"Invalid shared Engram checkpoint tensor {name}")
+                seen.add(name)
+                continue
+            if name in state or name not in expected or (streaming and name in self._pending):
                 raise ValueError(f"Duplicate or unexpected HP tensor {name}")
             if self.ep is not None:
                 value = self.ep.shard(name, value)
-            if value.dtype != expected[name].dtype or value.shape != expected[name].shape:
+            # A full-gather bucket can carry HSDP master weights. copy_ converts only the local shard.
+            cast = streaming and value.dtype == torch.float32 and expected[name].dtype == torch.bfloat16
+            if (value.dtype != expected[name].dtype and not cast) or value.shape != expected[name].shape:
                 raise ValueError(f"DS4.1 dtype or shape mismatch for {name}")
             state[name] = value
-        if state.keys() != expected.keys():
+        if seen != external.keys():
+            raise ValueError("Incomplete initial Engram checkpoint")
+        if not streaming and state.keys() != expected.keys():
             raise ValueError(f"Incomplete DS4.1 publication, missing {sorted(expected.keys() - state.keys())}")
+        if self._loaded:
+            # The packed receive buffer is released after this RPC. Keep only the names between buckets.
+            with torch.no_grad():
+                for name, value in state.items():
+                    expected[name].copy_(value)
+            if streaming:
+                self._pending.update(state)
+                return {f"hp.{name}" for name in state}
+        else:
+            self.hp.load_state_dict(state, strict=True)
         self._tokens = None
-        self.hp.load_state_dict(state, strict=True)
+        self._refresh()
+        self._loaded = True
+        return {f"hp.{name}" for name in state}
+
+    def _refresh(self) -> None:
         if self.ep is not None:
             self.ep.refresh()
         if self.incremental is not None:
             self.incremental.reset()
         if self._graph_sizes and not self._loaded:
-            self._moe_graphs = capture_moe_graphs(self.hp, self._graph_config, self._graph_sizes, self._graph_pad)
+            self._moe_graphs = capture_moe_graphs(
+                self.hp, self._graph_config, self._graph_sizes, self._graph_pad, self.ep.schedule if self.ep else None,
+            )
         for graph in self._moe_graphs:
             graph.validate_storage()
-        self._loaded = True
-        return {f"hp.{name}" for name in state}

@@ -1,3 +1,12 @@
+consistency:
+  schema_version: 1
+  mode: batch_invariant
+  attention_backend: flash_attention_npu_v4
+  moe_backend: all_gather
+  batch_invariant:
+    provider: torch_npu_level3
+    fill_uninitialized_memory: false
+
 # Full 48-layer model. 8 training DP ranks x 16 questions x 8 responses per question.
 model:
   registry_name: qwen3_30b_a3b
@@ -117,26 +126,29 @@ train:
     enabled: false
     min_gradient_norm: 0.0
     require_mixed_rewards: false
+  world_size: 16
   accelerator:
-    dp_replicate: 1
-    dp_shard: 8
-    tp: 2
-    cp: 1
-    pp: 1
+    tp_size: 2
+    cp_size: 1
+    ep_size: 8
+    pp_size: 1
+    sequence_parallel: false
+  fsdp_config:
+    dp_shard_size: 8
+    edp_shard_size: 2
+    vdp_shard_size: 1
     reshard_after_forward: true
     comm_fusion: true
-    cpu_offload: false
-    reference_cpu_offload: false  # Keep shards on NPU during training; offload them for rollout.
-    offload_during_rollout: true
-    activation_checkpoint: full
-    ep: 8
-    edp_shard: 2
-    sequence_parallel: false
+    enable_offload: false
+    mix_precision:
+      param_dtype: bfloat16
+      reduce_dtype: float32
+      output_dtype: null
   mixed_precision:
     enabled: true
-    param_dtype: bfloat16
-    reduce_dtype: float32
-    output_dtype: null
+  reference_cpu_offload: false  # Keep shards on NPU during training; offload them for rollout.
+  offload_during_rollout: true
+  activation_checkpoint: full
   optimizer:
     lr: 1.0e-06
     lr_min: 0.0
@@ -195,11 +207,3 @@ logging:
     mode: disabled
     entity: null
     directory: /results/wandb
-
-consistency:
-  schema_version: 1
-  mode: batch_invariant
-  attention_backend: flash_attention_npu_v4
-  batch_invariant:
-    provider: torch_npu_level3
-    fill_uninitialized_memory: false

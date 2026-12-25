@@ -76,49 +76,6 @@ def _positive_integer(section: Mapping[str, Any], field: str, prefix: str) -> in
     return value
 
 
-def _trainer_topology(accelerator: Mapping[str, Any]) -> dict[str, int]:
-    """Return the validated Trainer topology used by Hyper-RL orchestration."""
-    topology = {
-        "dp_replicate": int(accelerator.get("dp_replicate", 1)),
-        "dp_shard": int(accelerator.get("dp_shard", 0)),
-        "tp": int(accelerator.get("tp", 1)),
-        "cp": int(accelerator.get("cp", 1)),
-        "pp": int(accelerator.get("pp", 1)),
-    }
-    non_positive = {name: size for name, size in topology.items() if size <= 0}
-    if non_positive:
-        raise ValueError(
-            "Trainer parallel sizes must be positive integers, "
-            f"got {non_positive}"
-        )
-    unsupported = {}
-    for name, size in topology.items():
-        if name == "dp_replicate" and size != 1:
-            unsupported[name] = size
-        elif name == "cp" and size not in (1, 2, 4):
-            unsupported[name] = size
-        elif name == "pp" and size != 1:
-            unsupported[name] = size
-    if unsupported:
-        raise ValueError(
-            "Hyper-RL Trainer currently supports dp_replicate=1, "
-            f"CP1/CP2/CP4 and PP=1; invalid topology={unsupported}"
-        )
-    return topology
-
-
-def _trainer_world_size(accelerator: Mapping[str, Any]) -> int:
-    """Return the physical process count for one supported Trainer topology."""
-    topology = _trainer_topology(accelerator)
-    return math.prod(topology.values())
-
-
-def _trainer_data_parallel_size(accelerator: Mapping[str, Any]) -> int:
-    """Return the logical Trainer data-parallel degree excluding model axes."""
-    topology = _trainer_topology(accelerator)
-    return topology["dp_replicate"] * topology["dp_shard"]
-
-
 def router_replay_mode(config: Mapping[str, Any]) -> str:
     """Read the single RL-owned replay switch, rejecting unsupported modes."""
     replay = optional_mapping(required_mapping(config, "train"), "router_replay")
@@ -152,16 +109,16 @@ def _normalize_dtype_name(name: Any) -> Optional[str]:
     return canonical_name
 
 
-def _activation_checkpoint_mode(accelerator_config: Mapping[str, Any]) -> str:
+def _activation_checkpoint_mode(train_config: Mapping[str, Any]) -> str:
     """Normalize the activation-checkpoint mode."""
-    configured_value = accelerator_config.get("activation_checkpoint", "off")
+    configured_value = train_config.get("activation_checkpoint", "off")
     if isinstance(configured_value, bool):
         mode = "full" if configured_value else "off"
     else:
         mode = str(configured_value).lower()
     if mode not in ("off", "full", "selective"):
         raise ValueError(
-            "train.accelerator.activation_checkpoint must be off, full, selective, "
+            "train.activation_checkpoint must be off, full, selective, "
             f"or a Boolean, got {configured_value!r}"
         )
     return mode

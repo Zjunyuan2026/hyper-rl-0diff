@@ -1,0 +1,2 @@
+# Patch hunks must preserve the source tree's line endings, including mixed CRLF and LF.
+*.patch -text whitespace=cr-at-eol

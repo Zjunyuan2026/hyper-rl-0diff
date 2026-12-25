@@ -121,7 +121,8 @@ def _validate_reward_service_evidence(output: Path, phase: int, rows: dict, step
         require(recipe_path.is_file(), f"Missing RM evaluation recipe: {recipe_path}")
         recipe = yaml.safe_load(recipe_path.read_text())
         accelerator = recipe["train"]["accelerator"]
-        dp_size = int(accelerator.get("dp_shard", 1)) * int(accelerator.get("dp_replicate", 1))
+        model_parallel = math.prod(accelerator.get(k, 1) for k in ("tp_size", "cp_size", "pp_size"))
+        dp_size = recipe["train"]["world_size"] // model_parallel
         global_batch = int(recipe["evaluation"]["batch_size"]) * dp_size
         require(global_batch > 0, f"Invalid RM evaluation global batch: {global_batch}")
         expected_cycles += math.ceil(evaluation_samples / global_batch)

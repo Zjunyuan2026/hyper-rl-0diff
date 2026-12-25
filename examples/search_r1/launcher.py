@@ -60,7 +60,7 @@ def training_command(steps: int, resume: bool = False, overrides: list[str] | No
         command[command.index("examples/search_r1/configs/qwen3_4b_search_r1.yaml")] = (
             "examples/fully_async/configs/qwen3_4b_search_r1.yaml")
         command.append(f"--rollout.vllm.visible_devices={rollout_devices}")
-        command.extend((f"--train.accelerator.dp_shard={processes}",
+        command.extend((f"--train.world_size={processes}", f"--train.fsdp_config.dp_shard_size={processes}",
                         f"--rollout.vllm.data_parallel_size={processes}"))
     if resume:
         command.append("--train.checkpoint.load_path=/resume")

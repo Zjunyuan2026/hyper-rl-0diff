@@ -21,6 +21,8 @@ from typing import Any
 import torch
 from torch import nn
 
+from hyper_rl.unified_execution.vllm.moe.schedule import DPSchedule
+
 
 def graph_sizes(sizes: list[int] | tuple[int, ...], pad: bool) -> tuple[int, ...]:
     """Validate opt-in capture sizes in live token rows, independent of the prompt capacity."""
@@ -35,6 +37,8 @@ def graph_sizes(sizes: list[int] | tuple[int, ...], pad: bool) -> tuple[int, ...
 
 class MoEGraph:
     """One graph set per local HP MoE, with fixed input addresses and owned output storage."""
+
+    schedule: DPSchedule | None = None
 
     def __init__(self, layer: nn.Module, config: Any, sizes: tuple[int, ...], pad: bool) -> None:
         from vllm.config import CUDAGraphMode
@@ -94,8 +98,10 @@ class MoEGraph:
         if self._layer.training or torch.is_grad_enabled():
             raise RuntimeError("DS4.1 MoE graph requires inference")
         size = hidden_states.size(1)
-        idx = bisect_left(self._sizes, size)
-        if (not size or idx == len(self._sizes) or (not self._pad and self._sizes[idx] != size)
+        # A short decode and a peer's long prefill must take the same graph or eager branch.
+        extent = self.schedule.extent if self.schedule is not None else size
+        idx = bisect_left(self._sizes, extent)
+        if (not size or idx == len(self._sizes) or (not self._pad and self._sizes[idx] != extent)
                 or any(value is not None for value in kwargs.values())):
             self.stats["eager"] += 1
             return self._original(hidden_states, input_ids=input_ids, **kwargs)
@@ -118,7 +124,8 @@ class MoEGraph:
 
 
 @torch.inference_mode()
-def capture_moe_graphs(hp: nn.Module, config: Any, sizes: tuple[int, ...], pad: bool) -> list[MoEGraph]:
+def capture_moe_graphs(hp: nn.Module, config: Any, sizes: tuple[int, ...], pad: bool,
+                       schedule: DPSchedule | None = None) -> list[MoEGraph]:
     """Capture the already loaded local experts and bind them without changing HP state names."""
     from vllm_ascend.worker.model_runner_v1 import graph_capture
 
@@ -130,5 +137,6 @@ def capture_moe_graphs(hp: nn.Module, config: Any, sizes: tuple[int, ...], pad: 
         graphs = [MoEGraph(layer, config, sizes, pad) for layer in layers]
         capture.stream.synchronize()
     for layer, graph in zip(layers, graphs, strict=True):
+        graph.schedule = schedule
         layer.forward = graph.forward
     return graphs

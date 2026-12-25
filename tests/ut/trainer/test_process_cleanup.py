@@ -90,6 +90,18 @@ class TestDistributedTeardown(unittest.TestCase):
         self.destroy.assert_called_once_with()
         self._assert_caches_cleared()
 
+    def test_shared_engram_owner_outlives_worker_cleanup(self) -> None:
+        """A late worker may still need the mapping until service shutdown finishes."""
+        owner = MagicMock()
+        engine = MagicMock()
+        engine.close.side_effect = owner.cleanup.assert_not_called
+        lifecycle = RunLifecycle(rollout_engine=engine, engram_owner=owner)
+        lifecycle.close()
+        engine.close.assert_called_once()
+        lifecycle.rollout_engine = None
+        lifecycle.close()
+        owner.cleanup.assert_called_once()
+
     def test_repeated_teardown_does_not_destroy_an_absent_group(self) -> None:
         """A second cleanup after the default group is gone remains safe."""
         self.group.side_effect = [True, False]

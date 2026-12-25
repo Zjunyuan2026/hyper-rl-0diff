@@ -18,7 +18,7 @@ from hyper_rl.unified_execution.models import model_families, resolve_runtime_sy
 
 
 def __getattr__(name: str) -> object:
-    """Load only the requested worker, keeping direct-engine adapters out of the plugin."""
+    """Load only the requested worker without importing other model runtimes."""
     for family in model_families():
         if family.vllm_architecture == name:
             return resolve_runtime_symbol(family.rollout_target)

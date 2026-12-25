@@ -27,9 +27,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.in
     CSA2Indexer,
     CSA2IndexerOutput,
 )
-from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer_kl_loss import (
-    shared_compressed_indexer_kl_loss,
-)
+from hyper_parallel.components.ops import dsa_indexer_kl
 from hyper_rl.algorithm import build_algorithm
 from hyper_rl.config.loader import load_config
 from hyper_rl.config.validate import validate_config
@@ -45,7 +43,7 @@ def test_cp_recipe(tmp_path: Path, cp: int, pcp: int, monkeypatch: pytest.Monkey
     """Keep eight devices while choosing training and inference context sizes independently."""
     path = repo_root(__file__) / "examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml"
     config = load_config(str(path), [
-        f"--train.accelerator.dp_shard={8 // cp}", f"--train.accelerator.cp={cp}",
+        f"--train.fsdp_config.dp_shard_size={8 // cp}", f"--train.accelerator.cp_size={cp}",
         f"--rollout.vllm.data_parallel_size={8 // pcp}", f"--rollout.vllm.context_parallel_size={pcp}",
     ])
     (tmp_path / "config.json").write_text(json.dumps({
@@ -104,9 +102,11 @@ class _TinyModel(torch.nn.Module):
         return {"logits": self.weight[input_ids]}
 
 
-def _role(size, rank, *, bound=True):
+def _role(size, rank, *, bound=True, alignment=1):
     mesh = SimpleNamespace(size=lambda: size, get_local_rank=lambda: rank, get_group=lambda: "cp")
     model = _TinyModel(mesh if bound else None)
+    if alignment > 1:
+        model.unified_cp_query_alignment = alignment
     setup = SimpleNamespace(mesh_context=SimpleNamespace(cp_size=size, tp_size=1, ep_size=1, sequence_parallel=False))
     _prepare_role_model(model, setup, "dense", 0)
     return model
@@ -164,6 +164,27 @@ def test_cp_rejects_missing_attention_mesh() -> None:
         _role(2, 0, bound=False)
 
 
+@pytest.mark.parametrize("degree", [2, 4])
+def test_cp_aligned_swa_tiles(degree: int) -> None:
+    """A 1062-token document splits at 544 instead of 531 for CP2, with no interior padding."""
+    ids = (torch.arange(1062) % 10).unsqueeze(0)
+    valid = torch.ones_like(ids, dtype=torch.bool)
+    expected = torch.zeros(1, ids.size(1) - 1, dtype=torch.bool)
+    expected[0, [543, 544, 1056, 1060]] = True
+    masks, targets = [], []
+    for rank in range(degree):
+        model = _role(degree, rank, alignment=16)
+        actor = SimpleNamespace(actor_model=model)
+        local = Actor.sequence_log_probs(actor, ids, valid, cp_local=True)
+        params = model.inputs["packed_seq_params"]
+        assert params.local_query_start == 1088 // degree * rank
+        assert local.shape == (1, 1088 // degree)
+        masks.append(model.inputs["router_token_mask"])
+        targets.append(Actor._local_targets(actor, expected))
+    assert torch.equal(torch.cat(masks, dim=1), torch.nn.functional.pad(valid, (0, 26)))
+    assert torch.equal(torch.cat(targets, dim=1), torch.nn.functional.pad(expected, (0, 27)))
+
+
 def test_tp_cp_indexer_selection() -> None:
     """TP score reduction can return a leaf tensor. Only discrete selection may drop gradients."""
     model = _TinyModel(SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0))
@@ -213,7 +234,7 @@ def test_indexer_kl_global_mean(size, valid):
             rows = slice(rank * width, (rank + 1) * width)
             with scope:
                 out = indexer(CSA2IndexerOutput(choices[:, rows], key, None, query[:, rows], weights[:, rows]))
-                kl = shared_compressed_indexer_kl_loss(
+                kl = dsa_indexer_kl(
                     out.index_query, key, out.merge_weight, teacher[:, :, rows], bank,
                     out.topk_indices, torch.zeros(2), attention_scale=.5, loss_coeff=indexer.loss_coeff)
                 # A zero main loss still receives the independent auxiliary gradient.

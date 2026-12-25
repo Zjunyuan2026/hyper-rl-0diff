@@ -24,7 +24,9 @@ logger = logging.getLogger(__name__)
 class RunLifecycle:
     """Close owned services and distributed resources, preserving primary failures."""
 
-    def __init__(self, *, _tracker: Any = None, rollout_manager: Any = None, rollout_engine: Any = None, reward_model_client: Any = None, _router_replay: Any = None, _runtime_started: Any = None, state: Any = None) -> None:
+    def __init__(self, *, _tracker: Any = None, rollout_manager: Any = None, rollout_engine: Any = None,
+                 reward_model_client: Any = None, _router_replay: Any = None, _runtime_started: Any = None,
+                 state: Any = None, engram_owner: Any = None) -> None:
         """Bind explicit dependencies for this lifecycle boundary."""
         self._tracker = _tracker
         self.rollout_manager = rollout_manager
@@ -33,6 +35,7 @@ class RunLifecycle:
         self._router_replay = _router_replay
         self._runtime_started = _runtime_started
         self.state = state
+        self._engram_owner = engram_owner
         self._rollout_closed_for_final_checkpoint = False
 
     def fail(self, error: BaseException, stage: str) -> None:
@@ -61,6 +64,14 @@ class RunLifecycle:
                 self._runtime_started,
             )
         finally:
+            owner = getattr(self, "_engram_owner", None)
+            if owner is not None:
+                try:
+                    owner.cleanup()
+                except OSError as error:
+                    logger.warning("Shared Engram cleanup failed: %s", error)
+                else:
+                    self._engram_owner = None
             replay = getattr(self, "_router_replay", None)
             if replay is not None:
                 replay.remove()

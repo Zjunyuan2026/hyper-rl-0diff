@@ -168,7 +168,7 @@ def capture_training_structure(model: Any, payload: dict, *, inference: bool = F
     """
     payload = parse_unified_payload(payload)
     family = get_model_family(getattr(model.config, "model_type", None))
-    if family.model_type != payload.get("model_family", "qwen3"):
+    if family.model_type != payload["model_family"]:
         raise ValueError("Unified model family differs from the Actor contract")
     if getattr(model.config, "attention_dropout", 0.0) != 0.0:
         raise ValueError("Unified training requires attention_dropout=0")
@@ -179,10 +179,12 @@ def capture_training_structure(model: Any, payload: dict, *, inference: bool = F
     structure = model_structure(model)
     replaced = set(getattr(model, "_hp_replaced_module_fqns", ()))
     parallelism = payload["parallelism" if inference else "training_parallelism"]
-    for entry in payload["compute_plan_overrides"]:
+    enabled = {"cp": not inference and parallelism["cp"] > 1, "ep": False, "low_precision": False,
+               "sequence_parallel": parallelism["sequence_parallel"]}
+    for entry in payload["plan_overrides"]:
+        if (entry.get("replace") or {}).get("kind") != "module":
+            continue
         condition = entry.get("when")
-        enabled = {"cp": not inference and parallelism["cp"] > 1, "ep": False, "low_precision": False,
-                   "sequence_parallel": parallelism["sequence_parallel"]}
         if condition is not None and not enabled[condition]:
             continue
         patterns = entry["match"] if isinstance(entry["match"], list) else [entry["match"]]
@@ -237,7 +239,7 @@ def training_sequence_multiple(model: nn.Module, *, tp_size: int, cp_size: int,
 
 def _validate_pik_components(model: nn.Module, payload: dict, *, inference: bool) -> None:
     """Check every row replacement after HP build, before model execution."""
-    family = payload.get("model_family", "qwen3")
+    family = payload["model_family"]
     options = pik_row_options(payload["plan_overrides"], family)
     if options is None:
         return

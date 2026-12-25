@@ -181,9 +181,9 @@ def main() -> None:
     args, overrides = parser.parse_known_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
     config = load_config(args.config, overrides)
-    offload = config["train"]["accelerator"]["cpu_offload"]
+    offload = config["train"].get("fsdp_config", {}).get("enable_offload", False)
     if not isinstance(offload, bool):
-        raise ValueError("train.accelerator.cpu_offload must be a boolean")
+        raise ValueError("train.fsdp_config.enable_offload must be a boolean")
     plan = resolve_cpu_threads(detect_cpu_resources(), args.local_world_size,
                                cpu_offload=offload, environment=os.environ)
     # Validate the independent inference budget before allocating model memory.

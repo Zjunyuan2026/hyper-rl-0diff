@@ -27,13 +27,14 @@ from torch import nn
 from hyper_rl.unified_execution.models.deepseek_v41.rollout import (
     HyperParallelDeepseekV41ForCausalLM, incremental_config, reload_incremental_weights,
 )
+from hyper_rl.unified_execution.vllm.moe.schedule import DPSchedule
 from hyper_rl.unified_execution.models.deepseek_v41.moe import ExpertParallel, source_rows, validate_group
 from hyper_rl.unified_execution.ops.moe.cann_megamoe import CannMegaMoE, verified_vendor
 from hyper_rl.unified_execution.ops.moe.routing import ExpertLayout
 
 
 class TestExpertParallel(unittest.TestCase):
-    """Model a synchronized TP group with interleaved source rows."""
+    """Check independent DP queues and the interleaved single-queue layout."""
 
     def test_admission(self):
         """Keep the single-device default, expose MoE metadata only for explicit EP."""
@@ -53,11 +54,19 @@ class TestExpertParallel(unittest.TestCase):
             incremental_config(recipe, moe_backend="mc2")
 
     def test_group(self):
-        """Reject unsynchronized streams, uneven expert shards and remapping."""
+        """Accept both vLLM world conventions and reject mixed sources or remapping."""
         settings = dict(world_size=8, tensor_parallel_size=8, pipeline_parallel_size=1, data_parallel_size=1,
                         enable_eplb=False, enable_expert_parallel=True, decode_context_parallel_size=1,
                         prefill_context_parallel_size=1)
         self.assertEqual(validate_group(SimpleNamespace(**settings), 384), 8)
+        for size in (2, 4, 8):
+            for world in (1, size):
+                group = dict(settings, world_size=world, tensor_parallel_size=1, data_parallel_size=size)
+                self.assertEqual(validate_group(SimpleNamespace(**group), 384), size)
+        for bad in (dict(data_parallel_size=4, tensor_parallel_size=2), dict(pipeline_parallel_size=2),
+                    dict(decode_context_parallel_size=2), dict(prefill_context_parallel_size=2)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_group(SimpleNamespace(**(group | bad)), 384)
         for bad in (dict(world_size=1), dict(data_parallel_size=2), dict(enable_eplb=True),
                     dict(enable_expert_parallel=False), dict(tensor_parallel_size=4)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -122,6 +131,56 @@ class TestExpertParallel(unittest.TestCase):
             result = ep._forward(lambda v: v, x)
             self.assertTrue(torch.equal(result, x))
             self.assertTrue(torch.equal(gather.call_args.args[1], rows[-1]))
+
+    def test_decode_schedule(self):
+        """Decode reuses one mask address after eager, warmup and a fully idle step."""
+        schedule = DPSchedule(8, torch.device("cpu"))
+        self.assertNotIn("slots", vars(schedule))
+        address = schedule.active.data_ptr()
+        schedule.prepare(5, 7)
+        slots = schedule.slots
+        self.assertEqual(slots.tolist(), list(range(8)))
+        for size, live in ((4, 3), (4, 0), (4, 1), (1, 1), (2, 1)):
+            mask = torch.arange(size) < live
+            schedule.prepare_decode(mask)
+            self.assertEqual(schedule.extent, size)
+            self.assertEqual(schedule.active.data_ptr(), address)
+            self.assertTrue(torch.equal(schedule.active[:size], mask))
+        # A level-2 wake remaps the scratch mask without restoring its contents.
+        schedule.active.fill_(True)
+        schedule.prepare(2, 7)
+        self.assertIs(schedule.slots, slots)
+        self.assertEqual(schedule.active.tolist(), [True, True] + [False] * 6)
+        for shape in ((0,), (9,), (1, 1)):
+            with self.assertRaisesRegex(ValueError, "bucket"):
+                schedule.prepare_decode(torch.zeros(shape, dtype=torch.bool))
+
+    def test_independent_queues(self):
+        """Short and idle ranks issue identical tiles, return local rows and preserve mask storage."""
+        ep = ExpertParallel.__new__(ExpertParallel)
+        ep.schedule = DPSchedule(8, torch.device("cpu"))
+        ep._active = ep.schedule.active
+        address = ep._active.data_ptr()
+        ep.kernel = Mock(side_effect=lambda layer, x, ids, weights, active: x + 1)
+        ep.kernel.layout = ExpertLayout(16, 6, 2, 2, 2, 0)
+        ep.kernel.limit = 3
+        for live in (7, 1, 0, 4):
+            ep.schedule.prepare(live, 7)
+            x = torch.ones(max(1, live), 2)
+            routes = torch.ones(len(x), 6, dtype=torch.long)
+            ep.kernel.reset_mock()
+            result = ep._route(None, x, routes, routes.float())
+            self.assertTrue(torch.equal(result, x + 1))
+            calls = ep.kernel.call_args_list
+            self.assertEqual([len(c.args[1]) for c in calls], [3, 3, 1])
+            self.assertTrue(torch.equal(torch.cat([c.args[4] for c in calls]), torch.arange(7) < live))
+            self.assertEqual(ep._active.data_ptr(), address)
+            for column in (1, 2, 3):
+                padded = torch.cat([c.args[column] for c in calls])
+                self.assertFalse(padded[len(x):].any())
+        for live, extent in ((0, 0), (3, 2), (1, 9), (-1, 2)):
+            with self.assertRaises(ValueError):
+                ep.schedule.prepare(live, extent)
 
     def test_tiles(self):
         """Collective calls must split masks, routing weights and IDs at identical offsets."""

@@ -40,7 +40,7 @@ def test_recipe_matches_case(case: Case, tmp_path: Path) -> None:
     devices = list(range(case.cards))
     config = prepare_config(case, 1, (8100, 8200), devices)
     assert config["algorithm"]["name"] == case.algorithm
-    assert config["train"]["accelerator"]["tp"] == case.tp
+    assert config["train"]["accelerator"]["tp_size"] == case.tp
     assert config["rollout"]["vllm"]["weight_sync"]["strategy"] == case.strategy
     assert config["model"]["weights_path"] == "/model"
     if config["evaluation"]["enabled"]:
@@ -48,7 +48,7 @@ def test_recipe_matches_case(case: Case, tmp_path: Path) -> None:
         assert config["evaluation"]["max_samples"] == 8
         assert config["evaluation"]["max_new_tokens"] == 512
     assert config["agentic"].get("runner", "internal") == case.runner
-    assert config["train"]["accelerator"]["ep"] == 4
+    assert config["train"]["accelerator"]["ep_size"] == 4
     if case.runner == "codex":
         instruction = config["agentic"]["codex"]["instruction_template"]
         assert "never call any tool again" in instruction
@@ -100,8 +100,8 @@ def test_full_moe_gate_topology(mode: str, tmp_path: Path) -> None:
     config = prepare_moe_config(mode, 18100, tmp_path, tmp_path, tmp_path)
     trainer = config["train"]["accelerator"]
     rollout = config["rollout"]["vllm"]
-    assert trainer["dp_shard"] * trainer["tp"] == GRPO_MOE.world == 8
-    assert (trainer["ep"], trainer["edp_shard"]) == (4, 2)
+    assert config["train"]["world_size"] == GRPO_MOE.world == 8
+    assert (trainer["ep_size"], config["train"]["fsdp_config"]["edp_shard_size"]) == (4, 2)
     assert (rollout["data_parallel_size"], rollout["tensor_parallel_size"]) == (4, 2)
     assert rollout["model_implementation"] == mode
     if mode == "unified":
@@ -395,7 +395,7 @@ def test_execute_cleans_only_its_owned_container(
 def test_reward_service_cycles_follow_distributed_eval_batches(tmp_path: Path, damage: str) -> None:
     """Synthetic evidence must retain every scoring round and every actual request."""
     recipe = {"evaluation": {"batch_size": 1},
-              "train": {"accelerator": {"dp_shard": 2, "dp_replicate": 1}}}
+              "train": {"world_size": 2, "accelerator": {}}}
     # JSON is also a YAML document, keeping this fixture independent of a YAML dumper.
     (tmp_path / "phase-1.yaml").write_text(json.dumps(recipe))
     rows = {1: {"reward/request_count": 2},

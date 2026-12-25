@@ -37,7 +37,7 @@ def _configuration():
     return {
         "consistency": {"schema_version": 1, "mode": "architecture"},
         "model": {"name": "qwen3", "attn_implementation": "sdpa"},
-        "train": {"accelerator": {"tp": 1}, "plan_overrides": [{
+        "train": {"accelerator": {"tp_size": 1}, "plan_overrides": [{
             "match": "*.input_layernorm",
             "replace": {"kind": "module", "implementation": {"_target_":
                 "hyper_parallel.components.modules.RMSNorm"}},
@@ -76,6 +76,17 @@ class TestUnifiedRuntime(unittest.TestCase):
                                  original["train"]["plan_overrides"])
                 self.assertEqual("--enable-sleep-mode" in command, deployment == "colocated")
                 self.assertEqual(engine._server_environment("3")["HYPER_RL_UNIFIED_EXECUTION"], "1")
+
+    def test_unified_shutdown_uses_runtime_capability(self) -> None:
+        """All unified families share the process-drain policy on 0.30 without changing older CLIs."""
+        rollout = resolve_unified_execution_config(_configuration())["rollout"]
+        for runtime, timeout in (("0.30.0+ascend", 60), ("0.23.0", 0)):
+            with self.subTest(runtime=runtime), patch("hyper_rl.rollout.vllm.package_version", return_value=runtime):
+                engine = VLLMGenerationEngine(_model(), rollout)
+                command = engine._server_command("127.0.0.1", 8100)
+                self.assertEqual("--shutdown-timeout" in command, bool(timeout))
+                if timeout:
+                    self.assertEqual(command[command.index("--shutdown-timeout") + 1], str(timeout))
 
     def test_level3_policy_reaches_worker_without_global_vllm_patch(self):
         """Shared numerical policy retains prefix, chunked and decode graph settings."""
@@ -124,6 +135,21 @@ class TestUnifiedRuntime(unittest.TestCase):
             call(name, f"hyper_rl.unified_execution.vllm.entrypoints:{name}")
             for name in ("HyperParallelQwen3ForCausalLM", "HyperParallelQwen3MoeForCausalLM")
         ])
+
+    def test_ds41_worker_plugin(self):
+        """The v0.30 plugin resolves the HP config and lazy DS4.1 model before engine initialization."""
+        from transformers import AutoConfig
+
+        registry = Mock()
+        with patch.dict(os.environ, {"HYPER_RL_UNIFIED_EXECUTION": "1"}, clear=True), \
+                patch.dict("sys.modules", {"vllm": SimpleNamespace(ModelRegistry=registry)}), \
+                patch.object(vllm_plugin, "package_version", return_value="0.30.0"), \
+                patch.object(vllm_plugin, "install_vllm_weight_sync_hooks"), \
+                patch.object(vllm_plugin, "install_tool_evidence"):
+            vllm_plugin.install_runtime_hooks()
+        self.assertEqual(AutoConfig.for_model("hp_deepseek_v41").model_type, "hp_deepseek_v41")
+        name = "HyperParallelDeepseekV41ForCausalLM"
+        registry.register_model.assert_any_call(name, f"hyper_rl.unified_execution.models.deepseek_v41.rollout:{name}")
 
     def test_incomplete_model_update_cannot_commit_version(self):
         """Missing model weights leave the worker transaction active and unpublished."""

@@ -29,6 +29,25 @@ with `engine/` providing shared model, optimizer, residency, and offload mechani
 | Weight publication and IPC/HCCL transport | `hyper_rl/weight_sync/` |
 | CPU producer, versioned samples, and partial service | `hyper_rl/async_runtime/` |
 
+## Compute and storage meshes
+
+[Preflight](../hyper_rl/config/parallel.py) uses the same layout resolver as HyperParallel.
+Set `train.world_size` for offline validation or omit it to read the global torchrun `WORLD_SIZE` (one by default).
+The configured count must match the launched training processes. Configure rollout separately under `rollout.vllm`.
+
+- `train.accelerator` defines `tp_size`, `cp_size`, `pp_size`, `ep_size` and `vp_size`.
+  Logical DP is `world_size / (tp_size × cp_size × pp_size)`. EP and VP reuse the stage ranks.
+  The global prompt count is `DP × train.prompt_batch_size`.
+- `train.fsdp_config` controls dense, expert and vocabulary storage through `dp_shard_size`,
+  `edp_shard_size` and `vdp_shard_size`. On eight ranks with TP1, PP1 and CP4, changing
+  `dp_shard_size` from 2 to 8 changes dense replicas from four to one. Logical DP stays at two.
+- When migrating, compute `world_size` from the old `dp_replicate × dp_shard × tp × cp × pp`.
+  Move the original shard sizes into `fsdp_config` and remove the old keys. Put dtypes under
+  `train.fsdp_config.mix_precision` and keep the `train.mixed_precision.enabled` switch.
+  Use `train.fsdp_config.enable_offload`, `train.activation_checkpoint`, `train.reference_cpu_offload`
+  and `train.offload_during_rollout` for residency and recomputation.
+  Rank-local optimizer checkpoints require matching compute and storage layouts.
+
 ## Control Plane
 
 Configuration validates algorithms, models, device topology, and paths before starting the distributed environment. Both startup and training failures use `RunLifecycle` to clean up owned resources while preserving the original exception.

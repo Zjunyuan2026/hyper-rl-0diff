@@ -307,7 +307,7 @@ class TestLaunch(unittest.TestCase):
 
     def test_main_shares_resolved_endpoint_and_validated_environment(self) -> None:
         """Mounts, the launch script and manifest consume the same resolved host inputs."""
-        config = {"train": {"accelerator": {"dp_shard": 2}},
+        config = {"train": {"world_size": 2, "accelerator": {}},
                   "agentic": {"codex": {"workspace": {"docker_host": launch.LOCAL_DOCKER_HOST}}}}
         environment = {"HCCL_IF_BASE_PORT": "63200", "HCCL_NPU_SOCKET_PORT_RANGE": "63200-63299"}
         image = subprocess.CompletedProcess(["inspect"], 0, stdout="sha256:controller\n", stderr="")

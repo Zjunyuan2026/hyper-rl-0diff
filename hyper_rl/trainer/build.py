@@ -37,6 +37,7 @@ from hyper_rl.distillation.teacher import TeacherManager
 from hyper_rl.trainer.checkpoint import CheckpointResources, RLCheckpointManager
 from hyper_rl.config.schema import build_model_registration, required_mapping, router_replay_mode, uses_colocated_vllm
 from hyper_rl.config.resolve import build_runtime_config, resolve_router_replay_config, resolve_unified_execution_config
+from hyper_rl.config.parallel import trainer_world_size
 from hyper_rl.config.limits import resolve_vllm_automatic_limits
 from hyper_rl.config.validate import validate_config
 from hyper_rl.data.experience import ExperiencePreparer
@@ -65,6 +66,8 @@ from hyper_rl.unified_execution.batch_invariant import (
     initialize_batch_invariant,
     verify_batch_invariant,
 )
+from hyper_rl.unified_execution.training.bindings import bind_training_role
+
 
 def _configure_batch_invariant_communication(config: Mapping[str, Any]) -> None:
     """Align HCCL options before Trainer and rollout process groups initialize."""
@@ -134,6 +137,8 @@ class _TrainerBuilder:
     """Assemble selected resources once; loops retain only the resources they use."""
 
     _run_rank_synchronized = staticmethod(run_synchronized)
+    _engram_owner = None
+    _engram_directory: str | None = None
 
     def __init__(self, resolved_config: Mapping[str, Any]) -> None:
         """Validate configuration and build the complete distributed runtime."""
@@ -162,6 +167,7 @@ class _TrainerBuilder:
             self._build_runtime()
         except BaseException as error:
             lifecycle = RunLifecycle(
+                engram_owner=self._engram_owner,
                 _tracker=self._tracker, rollout_manager=getattr(self, "rollout_manager", None),
                 rollout_engine=getattr(self, "rollout_engine", None),
                 reward_model_client=getattr(self, "reward_model_client", None),
@@ -174,6 +180,9 @@ class _TrainerBuilder:
         """Initialize one process group, device, mesh, and seed for every role."""
         initialize_distributed(self.runtime_config.training.backend)
         self._runtime_started = True
+        expected = trainer_world_size(self.resolved_config["train"])
+        if dist.get_world_size() != expected:
+            raise ValueError(f"torchrun world size {dist.get_world_size()} differs from train.world_size={expected}")
         self.distributed_setup = create_distributed_setup_from_config(
             self.runtime_config
         )
@@ -190,11 +199,7 @@ class _TrainerBuilder:
         self.device = torch.device((torch.accelerator.current_accelerator() or torch.device("cpu")).type, local_rank)
         self.device_handle = torch.get_device_module()
         self.device_handle.set_device(local_rank)
-        dp_mesh = self.parallel_dims.dp_cp_mesh
-        if self.parallel_dims.cp_size > 1:
-            names = self.mesh.mesh_dim_names
-            axes = tuple(name for name in ("dp", "dp_replicate", "dp_shard") if name in names)
-            dp_mesh = self.mesh[axes[0]] if len(axes) == 1 else self.mesh[axes].flatten("rl_dp")
+        dp_mesh = self.mesh["dp"] if self.parallel_dims.cp_size > 1 else self.parallel_dims.dp_cp_mesh
         dp_group = None
         if dp_mesh is not None and self.parallel_dims.dp_size > 1:
             dp_group = dp_mesh.get_group()
@@ -256,9 +261,11 @@ class _TrainerBuilder:
     def _build_runtime(self) -> None:
         """Build tokenizer, data, requirement-selected roles, optimizers, and tracking."""
         self._build_tokenizer_and_data()
+        if self.resolved_config.get("model", {}).get("engram_storage") == "shared_host":
+            self._prepare_engram()
         self._build_models_and_optimizers()
         offload_manager = None
-        if self.resolved_config.get("train", {}).get("accelerator", {}).get("offload_during_rollout", False):
+        if self.resolved_config.get("train", {}).get("offload_during_rollout", False):
             roles = [(self.actor.actor_model, self.optimizer)]
             if self.reference_actor is not None:
                 roles.append((self.reference_actor.actor_model, None))
@@ -267,7 +274,7 @@ class _TrainerBuilder:
             actor=self.actor, reference_actor=self.reference_actor, critic=self.critic,
             device=self.device, run_synchronized=self._run_rank_synchronized,
             colocated=uses_colocated_vllm(self.resolved_config),
-            cpu_offload=self.resolved_config["train"]["accelerator"].get("cpu_offload", True),
+            cpu_offload=self.resolved_config["train"].get("fsdp_config", {}).get("enable_offload", False),
             offload_manager=offload_manager,
         )
         self._build_rollout_runtime()
@@ -322,10 +329,24 @@ class _TrainerBuilder:
             residency=self.residency, reward_model_client=self.reward_model_client,
         )
         self.lifecycle = RunLifecycle(
+            engram_owner=self._engram_owner,
             _tracker=self._tracker, rollout_manager=self.rollout_manager, rollout_engine=self.rollout_engine,
             reward_model_client=self.reward_model_client, _router_replay=self._router_replay,
             _runtime_started=self._runtime_started, state=self.state,
         )
+
+    def _prepare_engram(self) -> None:
+        """Publish one node-local directory to all roles before constructing HP on meta."""
+        from hyper_rl.unified_execution.models.deepseek_v41.shared_engram import create_shared_tables
+
+        self._engram_owner = self._run_rank_synchronized(
+            "Engram checkpoint staging",
+            lambda: create_shared_tables(self.model_registration.weights_path) if dist.get_rank() == 0 else None,
+        )
+        path = [self._engram_owner.name if self._engram_owner else None]
+        dist.broadcast_object_list(path, src=0)
+        self._engram_directory = path[0]
+        self.runtime_config.model = self.runtime_config.model.replace(engram_directory=path[0])
 
     def _build_tokenizer_and_data(self) -> None:
         """Build the shared tokenizer, train split, and optional evaluation split."""
@@ -365,8 +386,10 @@ class _TrainerBuilder:
             return None
         reference_runtime = self.runtime_config
         reference_setup = self.distributed_setup
-        if "reference" in train_config or "reference_cpu_offload" in train_config.get("accelerator", {}):
+        if "reference" in train_config or "reference_cpu_offload" in train_config:
             reference_runtime = build_runtime_config(self.resolved_config, reference=True)
+            if self._engram_directory:
+                reference_runtime.model = reference_runtime.model.replace(engram_directory=self._engram_directory)
             reference_setup = replace(self.distributed_setup, strategy_config=reference_runtime.fsdp_config)
             normalize_distributed_setup_overrides(reference_setup, reference_runtime)
         self._record_role_config("reference", reference_runtime, reference_setup)
@@ -379,22 +402,6 @@ class _TrainerBuilder:
             token_log_probs_chunk_size=train_config.get("token_log_probs_chunk_size", 512),
         )
 
-    @staticmethod
-    def _install_unified_training(model, unified) -> None:
-        """Attach shared attention and numerical-policy guards to a built role."""
-        if unified.get("model_family") == "qwen3_moe":
-            from hyper_rl.unified_execution.training.grouped_experts import (  # pylint: disable=import-outside-toplevel
-                bind_native_unpermute,
-            )
-            bind_native_unpermute(model)
-        if unified["attention_backend"] == "flash_attention_npu_v4":
-            from hyper_rl.unified_execution.training.grouped_query_attention import (  # pylint: disable=import-outside-toplevel
-                bind_gqa_v4_backend,
-            )
-            bind_gqa_v4_backend(model)
-        if "batch_invariant" in unified:
-            guard_training_numerics(model, unified["batch_invariant"])
-
     def _build_actor_model(self, train_config: Mapping[str, Any], unified: Optional[dict[str, Any]]) -> Any:
         """Build the trainable policy and capture its structure before binding the unified kernels."""
         actor_model = build_role_model(
@@ -406,11 +413,7 @@ class _TrainerBuilder:
             token_log_probs_chunk_size=train_config.get("token_log_probs_chunk_size", 512),
         )
         if unified is not None:
-            from hyper_rl.unified_execution.models.structure import (  # pylint: disable=import-outside-toplevel
-                capture_training_structure,
-            )
-            unified["training_structure"] = capture_training_structure(actor_model, unified)
-            self._install_unified_training(actor_model, unified)
+            bind_training_role(actor_model, unified, actor=True)
         self._record_role_config("actor", self.runtime_config, self.distributed_setup)
         return actor_model
 
@@ -422,7 +425,7 @@ class _TrainerBuilder:
         actor_model = self._build_actor_model(train_config, unified)
         reference_model = self._build_reference_model(train_config)
         if reference_model is not None and unified is not None:
-            self._install_unified_training(reference_model, unified)
+            bind_training_role(reference_model, unified)
         critic_model = None
         critic_config = train_config.get("critic", {})
         if self.algorithm.requirements.roles.critic:
@@ -547,6 +550,9 @@ class _TrainerBuilder:
         rollout_config = required_mapping(self.resolved_config, "rollout")
         agentic_config = required_mapping(self.resolved_config, "agentic")
         evaluation_config = required_mapping(self.resolved_config, "evaluation")
+        if self._engram_directory:
+            rollout_config = {**rollout_config, "vllm": {**rollout_config["vllm"],
+                                                        "_engram_directory": self._engram_directory}}
         self.rollout_engine = build_rollout_engine(
             rollout_config,
             self.model_registration,

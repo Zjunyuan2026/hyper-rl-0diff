@@ -28,8 +28,9 @@ from hyper_parallel.components.ops import ops
 from hyper_rl.algorithm import GRPOAlgorithm, GRPOConfig
 from hyper_rl.unified_execution.batch_invariant import verify_batch_invariant
 from hyper_rl.unified_execution.models.deepseek_v41.builder import build_deepseek_v41
-from hyper_rl.unified_execution.models.deepseek_v41.training import response_log_probs
+from hyper_rl.unified_execution.models.deepseek_v41.engram import publication_state
 from hyper_rl.unified_execution.models.deepseek_v41.rollout import register_replay, replay_config
+from hyper_rl.unified_execution.models.deepseek_v41.training import response_log_probs
 from tests.support.deepseek_v41 import tiny_recipe
 
 
@@ -64,7 +65,7 @@ def _update(model, samples):
     mask = torch.ones_like(actions, dtype=torch.bool)
     targets = objective.build_targets(torch.tensor(rewards, device="npu"), mask, group_ids=groups)
     loss = objective.compute_actor_loss(actions, torch.stack(old), None, targets.advantages, mask)
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.02, foreach=False)
+    optimizer = torch.optim.SGD((p for p in model.parameters() if p.requires_grad), lr=0.02, foreach=False)
     optimizer.zero_grad(set_to_none=True)
     (loss.total_loss_sum / loss.valid_token_count).backward()
     norm = torch.cat([p.grad.float().flatten() for p in model.parameters() if p.grad is not None]).norm()
@@ -78,7 +79,7 @@ def _update(model, samples):
 
 
 def _publish(engine, actor):
-    state = actor.state_dict()
+    state = publication_state(actor.state_dict())
 
     def reload_and_check(worker):
         loaded = worker.load_weights(state.items())
@@ -95,7 +96,7 @@ def _publish(engine, actor):
 
 
 def run(directory: Path) -> None:
-    """Cold-load independent HP instances and publish all tensors between requests."""
+    """Cold-load independent HP instances and publish mutable tensors between requests."""
     if os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") != "0":
         raise RuntimeError("Set VLLM_ENABLE_V1_MULTIPROCESSING=0 before importing vLLM")
     torch_npu.npu.set_device(0)

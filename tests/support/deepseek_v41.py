@@ -16,6 +16,7 @@
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 
 def tiny_recipe(directory: Path, *, depth: int = 4, capacity: int = 160) -> dict:
@@ -57,3 +58,46 @@ def fused_recipe(directory: Path, *, depth: int = 4, capacity: int = 384) -> dic
     )
     recipe["fusion_backend"] = "ascend_bf16"
     return recipe
+
+
+def full_decode_config() -> dict:
+    """vLLM captures the same three buckets for local, external and plugin workers."""
+    return dict(mode=0, cudagraph_mode="FULL_DECODE_ONLY", cudagraph_capture_sizes=[1, 2, 4],
+                cudagraph_num_of_warmups=1)
+
+
+def generate_full_decode(engine, requests: list, sampling, *, live_rows: set[int] | None = None) -> list:
+    """Require actual whole-model replay after capture and again after the policy update."""
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import get_forward_context
+    from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
+
+    original = ACLGraphWrapper.__call__
+    replays = []
+
+    def track(wrapper, *args, **kwargs):
+        ctx = get_forward_context()
+        full = ctx.cudagraph_runtime_mode == wrapper.runtime_mode == CUDAGraphMode.FULL
+        if full:
+            descriptor = ctx.batch_descriptor
+            entry = wrapper.concrete_aclgraph_entries.get(descriptor)
+            if entry is None or entry.aclgraph is None:
+                raise AssertionError("Unexpected Decode graph recapture")
+            replays.append(descriptor.num_tokens)
+        result = original(wrapper, *args, **kwargs)
+        if full and live_rows is not None:
+            # Synchronize only in the distributed correctness test, outside the graph.
+            size = descriptor.num_tokens
+            active = wrapper.unwrap().ep.schedule.active[:size].cpu()
+            swa = next(v for k, v in ctx.attn_metadata.items() if k.endswith(".swa_cache"))
+            if not active.equal(swa.flat_slot_mapping[:size].cpu() >= 0):
+                raise AssertionError("EP mask differs from the scheduler-owned Decode rows")
+            live_rows.add(int(active.sum()))
+        return result
+
+    with patch.object(ACLGraphWrapper, "__call__", track):
+        outputs = engine.generate(requests, sampling, use_tqdm=False)
+    if not replays:
+        raise AssertionError("No whole-model Decode replay")
+    print("FULL_DECODE_REPLAYS", replays, flush=True)
+    return outputs

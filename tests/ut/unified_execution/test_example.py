@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from safetensors import safe_open
@@ -29,6 +29,7 @@ from safetensors.torch import save_file
 
 from examples.consistency.scripts import prepare_checkpoint as crop
 from examples.consistency.scripts import run_consistency as acceptance
+from hyper_rl.unified_execution.training.audit import action_counts, install_action_audit, validate_audit_recipe
 
 
 def _metrics():
@@ -96,6 +97,55 @@ class TestConsistencyExample(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "consistency failed"):
                 acceptance.check_metrics_on_all_ranks(metrics)
             distributed.all_gather_object.assert_called_once()
+
+
+class TestActionAudit(unittest.TestCase):
+    """The optional acceptance path compares actual loss inputs before a mutable update."""
+
+    def test_mask_and_bit_patterns(self) -> None:
+        """Padding can contain nonfinite entries. Equal signed-zero magnitudes can still differ."""
+        sampled = torch.tensor([[0., -1., float("nan"), -3.]])
+        anchor = torch.tensor([[-0., -1., float("nan"), -3.]])
+        train = torch.tensor([[0., -1., float("nan"), -4.]], requires_grad=True)
+        for mask, expected in (([0, 0, 0, 0], [0, 0]), ([1, 1, 0, 1], [3, 2]), ([0, 1, 1, 0], [2, 1])):
+            actual = action_counts(sampled, anchor, train, torch.tensor([mask]))
+            self.assertEqual(actual.tolist(), expected)
+        with self.assertRaisesRegex(ValueError, "differentiable"):
+            action_counts(sampled, anchor, train.detach(), torch.ones_like(sampled))
+
+    def test_collective_rejects_stale_missing_and_changed_scores(self) -> None:
+        """All TP replicas count mismatches. The report counts actions only once."""
+        for version, score, target, success in ((2, 1., 1, True), (1, 1., 1, False),
+                                                (2, 1., 2, False), (2, -1., 1, False)):
+            step = Mock(return_value=0.5)
+            actor = SimpleNamespace(_optimizer_step=step, _micro_batch_loss=Mock(), _local_targets=lambda x: x[:, 1:])
+            trainer = SimpleNamespace(actor=actor, device="cpu", parallel_dims=SimpleNamespace(tp_size=2),
+                                      state=SimpleNamespace(global_step=2))
+            checks = [{"log_probs_valid_tokens": target}]
+            install_action_audit(trainer, checks)
+            batch = SimpleNamespace(loss_action_mask=torch.ones(1, 2), rollout_log_probs=torch.tensor([[0., 1.]]),
+                                    worker_policy_version=version)
+            train = torch.tensor([[score]], requires_grad=True)
+            actor._micro_batch_loss(batch, train, torch.ones(1, 1), 0, 1)
+            with patch("torch.distributed.get_rank", return_value=0), patch(
+                "torch.distributed.all_reduce", side_effect=lambda x: x[:3].mul_(2)
+            ):
+                if success:
+                    self.assertEqual(actor._optimizer_step(), 0.5)
+                    self.assertEqual(checks[0]["audited_actions"], 1)
+                    self.assertEqual(checks[0]["sampled_version"], 2)
+                    self.assertEqual(checks[0]["bit_mismatches"], 0)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "audit failed"):
+                        actor._optimizer_step()
+                    step.assert_not_called()
+
+    def test_independent_old_policy_required(self) -> None:
+        """The rollout column cannot stand in for Actor recomputation."""
+        cfg = dict(train=dict(old_log_prob_source="rollout"), rollout={}, algorithm=dict(name="grpo"),
+                   consistency=dict(mode="batch_invariant"))
+        with self.assertRaisesRegex(ValueError, "old_log_prob_source"):
+            validate_audit_recipe(cfg)
 
 
 class TestConsistencyCheckpoint(unittest.TestCase):

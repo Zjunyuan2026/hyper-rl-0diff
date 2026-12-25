@@ -21,9 +21,11 @@ from hyper_rl.workers.critic import build_value_model
 from hyper_rl.workers.adapters.qwen3 import build_causal_lm
 from hyper_rl.config.schema import (
     _activation_checkpoint_mode, _normalize_dtype_name, _optimizer_fp32_main_params,
-    _trainer_topology, build_model_registration, optional_mapping, required_mapping, router_replay_mode,
+    build_model_registration, optional_mapping, required_mapping, router_replay_mode,
 )
+from hyper_rl.config.parallel import training_layout
 from hyper_rl.config.validate import _validate_model_scope
+from hyper_rl.config.deepseek_v41 import V41_TRAINING_BACKEND
 from hyper_rl.unified_execution.contract import build_unified_payload
 from hyper_parallel.components.checkpoint.config import CheckpointingConfig
 from hyper_parallel.components.optim import AdamW, MultiLRScheduler
@@ -104,11 +106,13 @@ def _build_model_target(
 ) -> Target:
     """Build the pretrained causal-language-model target."""
     attention_implementation = trainer_attention_implementation(model_config)
-    if family in ("deepseek_v41", "deepseek_v4"):
-        builder = HyperAutoModelForCausalLM.from_pretrained
-        target_path = "hyper_parallel.models.HyperAutoModelForCausalLM.from_pretrained"
-        builder_options = {}
-    elif family == "qwen3_5" or (family == "qwen3_moe" and not unified):
+    if family == "deepseek_v41" and model_config.get("training_backend") == V41_TRAINING_BACKEND:
+        from hyper_rl.unified_execution.models.deepseek_v41.training import build_training_model  # pylint: disable=C0415
+
+        builder = build_training_model
+        target_path = "hyper_rl.unified_execution.models.deepseek_v41.training.build_training_model"
+        builder_options = {"indexer_backend": model_config.get("indexer_backend", "native")}
+    elif family in ("deepseek_v41", "deepseek_v4", "qwen3_5") or (family == "qwen3_moe" and not unified):
         builder = HyperAutoModelForCausalLM.from_pretrained
         target_path = "hyper_parallel.models.HyperAutoModelForCausalLM.from_pretrained"
         builder_options = {}
@@ -168,32 +172,29 @@ def _build_training_config(
     )
 
 
-def _build_accelerator_config(
-    accelerator_config: Mapping[str, Any],
-) -> AcceleratorConfig:
-    """Build the supported parallel-dimension configuration."""
-    return AcceleratorConfig(
-        tp_size=int(accelerator_config.get("tp", 1)),
-        cp_size=int(accelerator_config.get("cp", 1)),
-        ep_size=int(accelerator_config.get("ep", 1)),
-        pp_size=int(accelerator_config.get("pp", 1)),
-        sequence_parallel=bool(accelerator_config.get("sequence_parallel", False)),
-        loss_parallel=bool(accelerator_config.get("loss_parallel", False)),
-    )
-
-
 def _build_fsdp_config(
-    accelerator_config: Mapping[str, Any],
-    mixed_precision_config: Mapping[str, Any],
-    dp_shard: int,
+    fsdp: Mapping[str, Any],
+    mixed_precision_enabled: bool,
     family: str = "qwen3",
+    *,
+    training_backend: str | None = None,
 ) -> FSDP2Config:
     """Build FSDP, mixed-precision, and CPU-offload settings."""
-    mixed_precision_enabled = bool(mixed_precision_config.get("enabled", True))
+    mixed_precision_config = optional_mapping(fsdp, "mix_precision")
+    custom_params = {}
+    if training_backend == V41_TRAINING_BACKEND:
+        # HP's shifted mHC and router protect these parameters in Module._apply.
+        # HSDP materializes compute weights separately, bypassing that conversion.
+        custom_params = {
+            f"model.layers.*.{name}": {"param_dtype": "float32"}
+            for name in ("attn_hc.*", "ffn_hc.*", "mlp.gate.bias")
+        }
+    options = {"reshard_after_backward": False, "comm_fusion": True, **fsdp}
+    options.pop("mix_precision", None)
     return FSDP2Config(
-        dp_shard_size=dp_shard,
-        edp_shard_size=int(accelerator_config.get("edp_shard", 1)),
+        **options,
         mix_precision=FSDP2MixedPrecisionConfig(
+            custom_params=custom_params,
             param_dtype=(
                 _normalize_dtype_name(
                     mixed_precision_config.get("param_dtype", "bfloat16")
@@ -220,14 +221,6 @@ def _build_fsdp_config(
                 mixed_precision_config.get("cast_forward_inputs", family not in ("deepseek_v41", "deepseek_v4"))
             ),
         ),
-        enable_offload=bool(accelerator_config.get("cpu_offload", False)),
-        reshard_after_forward=bool(
-            accelerator_config.get("reshard_after_forward", True)
-        ),
-        reshard_after_backward=bool(accelerator_config.get("reshard_after_backward", False)),
-        requires_grad_sync=bool(accelerator_config.get("requires_grad_sync", True)),
-        comm_fusion=bool(accelerator_config.get("comm_fusion", True)),
-        comm_fusion_zero_copy=accelerator_config.get("comm_fusion_zero_copy"),
     )
 
 
@@ -245,11 +238,11 @@ def _build_checkpoint_config(
     )
 
 
-def _runtime_backend(train_config: Mapping[str, Any], accelerator_config: Mapping[str, Any]) -> str:
+def _runtime_backend(train_config: Mapping[str, Any], fsdp: Mapping[str, Any]) -> str:
     """Include CPU communication when optimizer state is offloaded."""
     backend = str(train_config.get("comm_backend") or "hccl")
-    if (accelerator_config.get("cpu_offload", False)
-            or accelerator_config.get("reference_cpu_offload", False)) and ":" not in backend:
+    if (fsdp.get("enable_offload", False)
+            or train_config.get("reference_cpu_offload", False)) and ":" not in backend:
         device_type = (torch.accelerator.current_accelerator() or torch.device("cpu")).type
         backend = f"cpu:gloo,{device_type}:{backend}"
     return backend
@@ -270,20 +263,16 @@ def build_runtime_config(
         raise ValueError("Qwen3.5/Qwen3.8 does not support a Critic model")
     model_config = required_mapping(config, "model")
     train_config = required_mapping(config, "train")
-    accelerator_config = required_mapping(train_config, "accelerator")
+    accelerator = required_mapping(train_config, "accelerator")
+    fsdp = optional_mapping(train_config, "fsdp_config")
     if reference:
         role_config = optional_mapping(train_config, "reference")
         train_config = {**train_config, **role_config}
-        accelerator_config = {
-            **accelerator_config,
-            "cpu_offload": accelerator_config.get(
-                "reference_cpu_offload", accelerator_config.get("cpu_offload", False)
-            ),
-        }
+        fsdp = {**fsdp, "enable_offload": train_config.get("reference_cpu_offload", fsdp.get("enable_offload", False))}
     if "plan_overrides" not in train_config:
         raise ValueError("train.plan_overrides is required; declare model replacement rules explicitly")
     optimizer_config = required_mapping(train_config, "optimizer")
-    mixed_precision_config = required_mapping(train_config, "mixed_precision")
+    mixed_precision_config = optional_mapping(fsdp, "mix_precision")
     checkpoint_config = required_mapping(train_config, "checkpoint")
     if critic:
         critic_config = optional_mapping(train_config, "critic")
@@ -293,20 +282,18 @@ def build_runtime_config(
     if model_config.get("config_overrides") not in (None, {}):
         raise ValueError("model.config_overrides is not supported by HyperAutoModel")
 
-    topology = _trainer_topology(accelerator_config)
-    dp_shard = topology["dp_shard"]
-    trainer_dp_size = topology["dp_replicate"] * topology["dp_shard"]
+    layout = training_layout(train_config)
     param_dtype_name = str(mixed_precision_config.get("param_dtype", "bfloat16"))
-    mixed_precision_enabled = bool(mixed_precision_config.get("enabled", True))
-    backend = _runtime_backend(train_config, accelerator_config)
+    mixed_precision_enabled = bool(optional_mapping(train_config, "mixed_precision").get("enabled", True))
+    backend = _runtime_backend(train_config, fsdp)
 
-    checkpoint_policy = accelerator_config.get("activation_checkpoint", "off")
+    checkpoint_policy = train_config.get("activation_checkpoint", "off")
     if isinstance(checkpoint_policy, Mapping):
         activation_checkpoint = resolve_component(
-            checkpoint_policy, annotation=ActivationCheckpointConfig, path="train.accelerator.activation_checkpoint",
+            checkpoint_policy, annotation=ActivationCheckpointConfig, path="train.activation_checkpoint",
         )
     else:
-        activation_checkpoint = ActivationCheckpointConfig(mode=_activation_checkpoint_mode(accelerator_config))
+        activation_checkpoint = ActivationCheckpointConfig(mode=_activation_checkpoint_mode(train_config))
 
     return TrainerConfig(
         model=_build_model_target(
@@ -326,14 +313,14 @@ def build_runtime_config(
         training=_build_training_config(
             train_config,
             optimizer_config,
-            trainer_dp_size,
+            layout.dp_size,
             int(train_config.get("prompt_batch_size", 1)),
             backend,
         ),
-        accelerator=_build_accelerator_config(accelerator_config),
+        accelerator=AcceleratorConfig(**accelerator),
         fsdp_config=_build_fsdp_config(
-            accelerator_config, mixed_precision_config, dp_shard,
-            family=registration.family,
+            fsdp, mixed_precision_enabled,
+            family=registration.family, training_backend=model_config.get("training_backend"),
         ),
         mixed_precision=MixedPrecisionConfig(enabled=mixed_precision_enabled),
         activation_checkpoint=activation_checkpoint,

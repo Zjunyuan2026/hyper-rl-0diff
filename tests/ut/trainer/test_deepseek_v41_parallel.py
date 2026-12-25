@@ -93,7 +93,7 @@ class TestDeepSeekV41Parallel(unittest.TestCase):
         (self.root / "config.json").write_text(json.dumps(self.model), encoding="utf-8")
         recipe = repo_root(__file__) / "examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml"
         self.config = load_config(str(recipe), [
-            "--train.accelerator.ep=4", "--train.accelerator.edp_shard=2",
+            "--train.accelerator.ep_size=4", "--train.fsdp_config.edp_shard_size=2",
         ])
         self.mesh = self.config["train"]["accelerator"]
         self.vllm = self.config["rollout"]["vllm"]
@@ -104,16 +104,19 @@ class TestDeepSeekV41Parallel(unittest.TestCase):
         for trainer in (1, 2, 4, 8):
             for rollout in (1, 2, 4, 8):
                 with self.subTest(trainer=trainer, rollout=rollout):
-                    self.mesh.update(tp=trainer, dp_shard=8 // trainer)
+                    self.mesh.update(tp_size=trainer)
+                    self.config["train"]["fsdp_config"]["dp_shard_size"] = 8 // trainer
                     self.vllm.update(tensor_parallel_size=rollout, data_parallel_size=8 // rollout)
                     validate_deepseek_v41_parallel(self.config, str(self.root))
 
     def test_fused_experts_and_heads(self):
         """Reject incompatible expert and attention splits."""
-        self.mesh.update(tp=2, ep=1)
+        self.mesh.update(tp_size=2, ep_size=1)
         with self.assertRaisesRegex(ValueError, "ep>1"):
             validate_deepseek_v41_parallel(self.config, str(self.root))
-        self.mesh.update(tp=1, ep=1, dp_shard=6, edp_shard=1)
+        self.mesh.update(tp_size=1, ep_size=1)
+        self.config["train"]["world_size"] = 6
+        self.config["train"]["fsdp_config"].update(dp_shard_size=6, edp_shard_size=1)
         self.vllm.update(tensor_parallel_size=3, data_parallel_size=2)
         with self.assertRaisesRegex(ValueError, "rollout TP=3"):
             validate_deepseek_v41_parallel(self.config, str(self.root))
@@ -148,7 +151,8 @@ class TestDeepSeekV41Parallel(unittest.TestCase):
         self.config["data"]["train_path"] = str(self.root / "train.parquet")
         for name in ("train.parquet", "tokenizer.json", "model.safetensors"):
             (self.root / name).touch()
-        self.mesh.update(tp=2, dp_shard=4)
+        self.mesh.update(tp_size=2)
+        self.config["train"]["fsdp_config"]["dp_shard_size"] = 4
         module = "examples.gsm8k.scripts.deepseek_v41_runtime"
         with (
             patch.dict(os.environ, clear=True),
@@ -160,8 +164,8 @@ class TestDeepSeekV41Parallel(unittest.TestCase):
         compat.assert_not_called()
         models.assert_called_once_with(self.root, self.root.resolve(), self.root.resolve(), crop=False)
         resolved = load_config(str(self.root / "launch.yaml"), [])
-        self.assertEqual(resolved["train"]["accelerator"]["ep"], 2)
-        self.assertEqual(resolved["train"]["accelerator"]["edp_shard"], 4)
+        self.assertEqual(resolved["train"]["accelerator"]["ep_size"], 2)
+        self.assertEqual(resolved["train"]["fsdp_config"]["edp_shard_size"], 4)
         self.assertNotIn("lm_head", [rule["match"] for rule in resolved["train"]["plan_overrides"]])
 
     def test_training_cp_launch(self):
@@ -170,7 +174,8 @@ class TestDeepSeekV41Parallel(unittest.TestCase):
         self.config["data"]["train_path"] = str(self.root / "train.parquet")
         for name in ("train.parquet", "tokenizer.json", "model.safetensors"):
             (self.root / name).touch()
-        self.mesh.update(dp_shard=4, tp=1, cp=2)
+        self.mesh.update(tp_size=1, cp_size=2)
+        self.config["train"]["fsdp_config"]["dp_shard_size"] = 4
         self.config["train"]["prompt_batch_size"] = 2
         module = "examples.gsm8k.scripts.deepseek_v41_runtime"
         with (
@@ -180,22 +185,24 @@ class TestDeepSeekV41Parallel(unittest.TestCase):
         ):
             prepare(self.root, self.config)
         resolved = load_config(str(self.root / "launch.yaml"), [])
-        self.assertEqual(resolved["train"]["accelerator"]["cp"], 2)
+        self.assertEqual(resolved["train"]["accelerator"]["cp_size"], 2)
         self.assertEqual(resolved["train"]["response_mini_batch_size"], 8)
         self.assertEqual(resolved["rollout"]["vllm"]["data_parallel_size"], 8)
-        self.mesh.update(cp=3)
+        self.mesh.update(cp_size=3)
         with self.assertRaisesRegex(ValueError, "CP=1, 2 or 4"):
             validate_deepseek_v41_parallel(self.config, str(self.root))
 
     def test_topology_and_router_constraints(self):
         """Reject inconsistent mesh sizes and routing parameters."""
-        self.mesh.update(dp_shard=4)
+        self.config["train"]["world_size"] = 4
+        self.config["train"]["fsdp_config"].update(dp_shard_size=4, edp_shard_size=1)
         with self.assertRaisesRegex(ValueError, "devices must match"):
             validate_deepseek_v41_parallel(self.config, str(self.root))
-        self.mesh.update(dp_shard=8, edp_shard=4)
-        with self.assertRaisesRegex(ValueError, "must divide training world"):
+        self.config["train"]["world_size"] = 8
+        self.config["train"]["fsdp_config"].update(dp_shard_size=8, edp_shard_size=4)
+        with self.assertRaisesRegex(ValueError, "edp_shard_size"):
             validate_deepseek_v41_parallel(self.config, str(self.root))
-        self.mesh.update(edp_shard=2)
+        self.config["train"]["fsdp_config"]["edp_shard_size"] = 2
         self.model.update(num_experts_per_tok=6)
         (self.root / "config.json").write_text(json.dumps(self.model), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "num_experts_per_tok"):

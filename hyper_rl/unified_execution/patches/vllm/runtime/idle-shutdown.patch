@@ -1,0 +1,26 @@
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -281,11 +281,22 @@
+         if renderer := getattr(self, "renderer", None):
+             renderer.shutdown()
+
++        handler = getattr(self, "output_handler", None)
+         if engine_core := getattr(self, "engine_core", None):
++            # An idle API child owns no engine processes to drain. Cancel its
++            # consumer before closing the queue that sends the dead-engine sentinel.
++            resources = getattr(engine_core, "resources", None)
++            if (
++                handler is not None
++                and resources is not None
++                and resources.engine_manager is None
++                and self.get_num_unfinished_requests() == 0
++            ):
++                cancel_task_threadsafe(handler)
++                handler = None
+             engine_core.shutdown(timeout=timeout)
+
+-        handler = getattr(self, "output_handler", None)
+         if handler is not None:
+             cancel_task_threadsafe(handler)
+
+     def get_num_unfinished_requests(self) -> int:

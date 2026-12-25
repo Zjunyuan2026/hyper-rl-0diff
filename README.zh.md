@@ -126,7 +126,7 @@ torchrun --standalone --nproc_per_node=8 \
 | Python 代码 | [代码生成与评分](examples/code/README.zh.md) |
 | SWE-Smith | [仓库型 Agent](examples/swe_smith/README.zh.md) |
 | OPD/MOPD | [教师指导训练](examples/distillation/README.zh.md) |
-| 训推一致性 | [采样概率检查](examples/consistency/README.md) |
+| 训推一致性 | [三类模型使用指南](hyper_rl/unified_execution/README.md) · [技术实现](hyper_rl/unified_execution/docs/architecture.md) · [Qwen3 示例](examples/consistency/README.md) |
 
 ---
 

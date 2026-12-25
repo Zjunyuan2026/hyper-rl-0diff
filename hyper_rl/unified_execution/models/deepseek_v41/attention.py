@@ -14,12 +14,14 @@
 # ============================================================================
 """Ascend vLLM cache ownership for the BF16 HP DS4.1 decoder."""
 
+from contextlib import nullcontext
 from copy import copy
 from dataclasses import replace
 from functools import wraps
 from typing import Any
 
 import torch
+from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.v1.kv_cache_interface import CircularBufferSpec
 from vllm_ascend.attention.dsa_v41 import (
@@ -35,9 +37,11 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     make_swa_cache_spec,
 )
 
+from hyper_rl.unified_execution.models.deepseek_v41.incremental import DecodeBatch, PairState, QueryBatch
+from hyper_rl.unified_execution.vllm.moe.schedule import DPSchedule
+from hyper_rl.unified_execution.modules.shifted_mhc import prepare_mhc_decode
 from hyper_rl.unified_execution.ops.attention.paged_indexer import PagedIndexer
 from hyper_rl.unified_execution.ops.attention.paged_sparse_mla import KVPages
-from hyper_rl.unified_execution.models.deepseek_v41.incremental import PairState, QueryBatch
 
 
 class _MetadataBuilder(AscendDSAV41MetadataBuilder):
@@ -108,7 +112,7 @@ def _name(layer: int, cache: str) -> str:
 class _Step:
     """One flattened HP forward. Metadata is shared across layers but never between scheduler steps."""
 
-    def __init__(self, batch: QueryBatch, caches: dict, metadata: dict, anchor: Any,
+    def __init__(self, batch: QueryBatch | DecodeBatch, caches: dict, metadata: dict, anchor: Any,
                  state_slots: torch.Tensor, history: tuple) -> None:
         self.batch = batch
         self.caches = caches
@@ -220,16 +224,23 @@ class _Step:
 class IncrementalDecoder:
     """Apply the existing HP model to scheduled suffixes with vLLM block tables."""
 
-    def __init__(self, config: Any, hp: torch.nn.Module) -> None:
+    def __init__(self, config: Any, hp: torch.nn.Module, schedule: DPSchedule | None = None) -> None:
         if hp.unified_attention_backend != "ascend_paged_bf16":
             raise ValueError("Expected the shared paged BF16 forward")
+        self.schedule = schedule
+        self.independent = config.parallel_config.data_parallel_size > 1
+        self.full_decode = not config.model_config.enforce_eager
         self.model = hp.model
         self.capacity = hp.unified_capacity
-        self.model.layers[0].self_attn.unified_core.verify_page_order(next(hp.parameters()).device)
+        device = next(hp.parameters()).device
+        self.model.layers[0].self_attn.unified_core.verify_page_order(device)
+        self._capture_sizes = tuple(config.compilation_config.cudagraph_capture_sizes) if self.full_decode else ()
+        self._mhc_decode = nullcontext
         self.caches = register_caches(config, self.model.layers)
         self._current = None
         self._token_pages = None
         self._history_depth = 0
+        self._swa = next(name for name in self.caches if name.endswith(".swa_cache"))
         self._anchor = next(name for name in self.caches if name.endswith(".long_kv_cache"))
         self._state = next(name for name in self.caches if name.endswith(".compressor.state_cache"))
         for layer in self.model.layers:
@@ -258,39 +269,77 @@ class IncrementalDecoder:
 
         setattr(owner, method, execute)
 
+    @torch.inference_mode()
     def reset(self) -> None:
-        """Discard token history after a policy change. The engine owns prefix invalidation."""
-        self._token_pages = None
+        """The engine evicts prefixes. Replays must retain their captured history address."""
+        if self.full_decode and self._token_pages is not None:
+            self._token_pages.zero_()
+        else:
+            self._token_pages = None
 
     def forward(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """Execute the live rows in scheduler order. Profiling has no assigned KV pages."""
         if torch.is_grad_enabled():
             raise RuntimeError("Incremental rollout requires inference mode")
-        md = get_forward_context().attn_metadata
+        ctx = get_forward_context()
+        md = ctx.attn_metadata
+        if self.schedule is not None and ctx.dp_metadata is None:
+            raise RuntimeError("Missing vLLM DP token counts for DS4.1 EP")
+        if self.independent and md is None and not ctx.in_profile_run:
+            # An idle queue owns no KV slots. It can still receive routes for its local experts.
+            empty = self.model.embed_tokens.weight.new_zeros((1, 1, self.model.config.hidden_size))
+            if self.schedule is not None:
+                self.schedule.prepare(0, ctx.max_tokens_across_dp)
+                for layer in self.model.layers:
+                    layer.mlp(empty)
+            return empty[0].expand(input_ids.size(0), -1).contiguous()
         if md is None:
             # Memory profiling can contain more rows than a single document.
-            return torch.cat([
-                self.model(input_ids=part.long()[None], use_cache=False).last_hidden_state[0]
-                for part in input_ids.split(self.capacity)
-            ])
+            outputs = []
+            for part in input_ids.split(self.capacity):
+                if self.schedule is not None:
+                    self.schedule.prepare(len(part), len(part))
+                outputs.append(self.model(input_ids=part.long()[None], use_cache=False).last_hidden_state[0])
+            return torch.cat(outputs)
         anchor = md[self._anchor]
-        count = anchor.num_actual_reqs
-        offsets = anchor.query_start_loc_cpu[:count + 1]
-        lengths = anchor.seq_lens_cpu if anchor.seq_lens_cpu is not None else anchor.seq_lens.cpu()
-        size = int(offsets[-1])
-        positions = positions[:size].long()
+        decode = self.full_decode and ctx.cudagraph_runtime_mode == CUDAGraphMode.FULL
+        if decode:
+            size = count = input_ids.numel()
+            positions = positions.long()
+            slots = md[self._swa].flat_slot_mapping[:count] if self.schedule is not None else None
+            batch = DecodeBatch(anchor.seq_lens[:count], positions, self.capacity, swa_slots=slots)
+            if self.schedule is not None:
+                self.schedule.prepare_decode(batch.live)
+        else:
+            count = anchor.num_actual_reqs
+            offsets = anchor.query_start_loc_cpu[:count + 1]
+            lengths = anchor.seq_lens_cpu if anchor.seq_lens_cpu is not None else anchor.seq_lens.cpu()
+            size = int(offsets[-1])
+            if self.schedule is not None:
+                self.schedule.prepare(size, ctx.max_tokens_across_dp)
+            positions = positions[:size].long()
+            batch = QueryBatch(offsets, lengths[:count], positions, self.capacity)
         ids = input_ids[:size].long()
-        batch = QueryBatch(offsets, lengths[:count], positions, self.capacity)
         if self._token_pages is None:
+            if decode:
+                raise RuntimeError("Warm up DS4.1 KV and Engram buffers before FULL capture")
             if batch.has_history:
                 raise RuntimeError("Found a stale DS4.1 prefix after cache reset")
+            # Level 2 discards everything allocated in vLLM's model-loading pool.
+            # Build immutable task descriptors during warmup, before graph capture.
+            if self.full_decode:
+                self._mhc_decode = prepare_mhc_decode(self._capture_sizes, self.model.config.hidden_size, ids.device)
             blocks = self.caches[self._anchor].kv_cache[0].size(0)
-            self._token_pages = torch.empty(blocks, 128, device=ids.device, dtype=torch.int32)
+            self._token_pages = torch.zeros(blocks, 128, device=ids.device, dtype=torch.int32)
         history = batch.engram(self._token_pages, anchor.block_table, ids, self._history_depth)
-        state_slots = md[self._state].block_table[:count, 0].long().contiguous()
+        state_slots = md[self._state].block_table[:count, 0]
+        if decode:
+            state_slots = torch.where(batch.live, state_slots, 0)
+        state_slots = state_slots.long().contiguous()
         self._current = _Step(batch, self.caches, md, anchor, state_slots, history)
         try:
-            result = self.model(input_ids=ids[None], position_ids=positions[None], use_cache=False)
+            with self._mhc_decode() if decode else nullcontext():
+                result = self.model(input_ids=ids[None], position_ids=positions[None], use_cache=False)
             hidden = result.last_hidden_state[0]
         finally:
             self._current = None

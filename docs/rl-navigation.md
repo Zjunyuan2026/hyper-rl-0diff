@@ -6,6 +6,7 @@ Paths are relative to ``; `tests/ut/` is relative to the repository root.
 
 | Feature | Configuration / entry point | Implementation | Validation |
 | --- | --- | --- | --- |
+| [Compute and storage meshes](architecture.md#compute-and-storage-meshes) | `train.world_size`, `train.accelerator`, `train.fsdp_config` | `hyper_rl/config/parallel.py` | `tests/ut/trainer/test_parallel.py` |
 | Construction and support matrix | `scripts/train_rl.py`, this run's YAML | `hyper_rl/config/loader.py`, `hyper_rl/config/`, `hyper_rl/trainer/build.py` | `tests/ut/trainer/test_config_runtime.py` |
 | Explicit replacement rules | `train.plan_overrides`, role overrides | `hyper_rl/config/resolve.py`, `hyper_rl/workers/adapters/qwen3.py` | `test_qwen3_master.py`, `test_moe_config.py` |
 | Synchronous training | Default execution mode | `hyper_rl/trainer/sync.py` | `test_trainer_orchestration.py` |
@@ -13,7 +14,7 @@ Paths are relative to ``; `tests/ut/` is relative to the repository root.
 | Colocated asynchronous training | `colocate_async` | `hyper_rl/trainer/colocate_async.py`, `hyper_rl/async_runtime/colocated.py` | `tests/ut/colocate_async/` |
 | GRPO/PPO/GSPO | `algorithm.name` | `hyper_rl/algorithm/`, `hyper_rl/workers/actor.py`, `critic.py` | `tests/ut/algorithm/`, `policy/` |
 | Probabilities, targets, and bootstrap | `old_log_prob_source`, algorithm requirements | `hyper_rl/workers/targets.py`, `hyper_rl/data/experience.py` | Target ordering, probability identity, and PPO tests |
-| Shared optimizer and residency | optimizer, accelerator | `hyper_rl/workers/engine/` | Optimizer precision, phase offload, and checkpoint tests |
+| Shared optimizer and residency | `train.optimizer`, `train.fsdp_config`, `train.offload_during_rollout` | `hyper_rl/workers/engine/` | Optimizer precision, phase offload, and checkpoint tests |
 | Dynamic batching / DP balance | Three token-budget types, `balance_dp_tokens` | `hyper_rl/workers/input/` | Batch budget, gradient, and row-order tests |
 | Agent and actual trajectories | `agentic`, examples | `hyper_rl/agentic/`, `hyper_rl/data/` | `tests/ut/agentic/`, `data/` |
 | Native-vLLM | `model_implementation: native` | `hyper_rl/rollout/vllm.py`, `vllm_plugin.py` | Rollout runtime, plugin, and sampler tests |
@@ -23,7 +24,7 @@ Paths are relative to ``; `tests/ut/` is relative to the repository root.
 | MoE R3 | `train.router_replay.mode` | `hyper_rl/workers/adapters/router_*`, `hyper_rl/rollout/router_capture.py` | Router replay and MoE tests |
 | Save and resume | `train.checkpoint` | `hyper_rl/trainer/checkpoint.py`, `hyper_rl/async_runtime/protocol.py` | Schema, precision, topology, version, RNG, and buffer recovery tests |
 | Qwen3 共享架构 | `consistency: {schema_version: 1, mode: architecture}` | `hyper_rl/unified_execution/`；共用公开 builder、`train.plan_overrides` 和 TP/SP | `tests/ut/unified_execution/test_contract.py`、`examples/consistency/scripts/run_qwen3_moe_consistency_docker.sh` |
-| Qwen3-MoE 共享架构 | `examples/consistency/configs/qwen3_moe_4l_rl.yaml` | `hyper_rl/unified_execution/models/` 描述模型，复用公共 builder、HP TP/SP/EP 和 GroupedExperts；训练动态 EP，推理使用 vLLM-Ascend 原生路由与专家计算，按槽位顺序合并并支持图捕获 | `tests/ut/unified_execution/test_contract.py`、`tests/ut/unified_execution/test_weights.py`、`examples/consistency/scripts/run_qwen3_moe_consistency_docker.sh` |
+| Qwen3-MoE 共享架构 | `examples/consistency/configs/qwen3_moe_4l_rl.yaml` | `hyper_rl/unified_execution/models/` 描述模型，复用公共 builder、HP TP/SP/EP 和 GroupedExperts；训练动态 EP，推理使用 vLLM-Ascend 路由打包与 HP 专家计算，按槽位顺序合并并支持图捕获 | `tests/ut/unified_execution/test_contract.py`、`tests/ut/unified_execution/test_weights.py`、`examples/consistency/scripts/run_qwen3_moe_consistency_docker.sh` |
 | Prefill 分段图 | `compilation_config.mode: 3`、`cudagraph_mode: FULL_AND_PIECEWISE` | `hyper_rl/unified_execution/vllm/entrypoints.py`；HP forward 进入 vLLM 分段编译 | `examples/consistency/scripts/run_qwen3_moe_consistency_docker.sh` |
 | Level 3 batch invariant | `consistency.mode: batch_invariant`；provider=`torch_npu_level3`，fill=false | `hyper_rl/unified_execution/batch_invariant.py`；Trainer 与推理 worker 独立初始化和核验 | `tests/ut/unified_execution/test_contract.py`、`tests/ut/rollout/test_unified_runtime.py`、两步 RL 示例 |
 | 独立 PIK | `PikPlan` / `prepare_pik` / `pik_linear`；不自动替换模型 | `hyper_parallel/components/parallelism_invariant/row_parallel_linear/`；Level 3 BMM、Triton 固定树、HCCL 搬运 | `tests/ut/components/test_parallelism_invariant.py`、`tests/ut/unified_execution/test_model.py`、`tests/st/test_unified_execution.py`；详见 Unified Execution README |

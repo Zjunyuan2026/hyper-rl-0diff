@@ -1,3 +1,12 @@
+consistency:
+  schema_version: 1
+  mode: batch_invariant
+  attention_backend: flash_attention_npu_v4
+  moe_backend: none
+  batch_invariant:
+    provider: torch_npu_level3
+    fill_uninitialized_memory: false
+
 model:
   registry_name: qwen3_4b
   name: qwen3
@@ -115,23 +124,27 @@ train:
     enabled: false
     min_gradient_norm: 0.0
     require_mixed_rewards: false
+  world_size: 8
   accelerator:
-    dp_replicate: 1
-    dp_shard: 8
-    tp: 1
-    cp: 1
-    pp: 1
+    tp_size: 1
+    cp_size: 1
+    pp_size: 1
+  fsdp_config:
+    dp_shard_size: 8
+    edp_shard_size: 1
+    vdp_shard_size: 1
     reshard_after_forward: true
     comm_fusion: true
-    cpu_offload: false
-    activation_checkpoint: full
-    reference_cpu_offload: true
-    offload_during_rollout: true
+    enable_offload: false
+    mix_precision:
+      param_dtype: bfloat16
+      reduce_dtype: float32
+      output_dtype: null
   mixed_precision:
     enabled: true
-    param_dtype: bfloat16
-    reduce_dtype: float32
-    output_dtype: null
+  activation_checkpoint: full
+  reference_cpu_offload: true
+  offload_during_rollout: true
   optimizer:
     lr: 1.0e-06
     lr_min: 0.0
@@ -220,11 +233,3 @@ logging:
     mode: disabled
     entity: null
     directory: /results/wandb
-
-consistency:
-  schema_version: 1
-  mode: batch_invariant
-  attention_backend: flash_attention_npu_v4
-  batch_invariant:
-    provider: torch_npu_level3
-    fill_uninitialized_memory: false

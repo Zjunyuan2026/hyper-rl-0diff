@@ -39,7 +39,7 @@ reward_model:
 ```
 
 RM TP times DP must equal the rollout device count. The RM needs its own port and
-a valid non-overlapping HCCL port range. Training requires `cpu_offload=true`.
+a valid non-overlapping HCCL port range. Training requires `train.fsdp_config.enable_offload=true`.
 Adjust the model, data, device count, and output path for the target machine.
 Use `swr.cn-east-3.myhuaweicloud.com/huawei-hyper-rl/hyper-rl:v0.23.0.post1-code-agent-arm64` and follow the
 [runtime image guide](../docker/README.md) for source and Ascend driver mounts.

@@ -18,7 +18,8 @@ import math
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Mapping
-from hyper_rl.config.schema import _positive_integer, _trainer_data_parallel_size, required_mapping
+from hyper_rl.config.parallel import training_layout
+from hyper_rl.config.schema import _positive_integer, required_mapping
 from hyper_rl.config.validate import _reject_removed_vllm_topology
 
 
@@ -49,7 +50,6 @@ def _validate_automatic_limit_inputs(
     rollout: Mapping[str, Any],
     agentic: Mapping[str, Any],
     train: Mapping[str, Any],
-    accelerator: Mapping[str, Any],
     vllm: Mapping[str, Any],
 ) -> tuple[int, int, int]:
     """Validate automatic-limit inputs and return DP, TP, and observation limits."""
@@ -70,7 +70,6 @@ def _validate_automatic_limit_inputs(
         (rollout, "num_return_sequences", "rollout"),
         (agentic, "max_turns", "agentic"),
         (train, "prompt_batch_size", "train"),
-        (accelerator, "dp_shard", "train.accelerator"),
         (vllm, "kv_cache_memory_bytes", "rollout.vllm"),
         (vllm, "max_model_len", "rollout.vllm"),
         (vllm, "max_num_batched_tokens", "rollout.vllm"),
@@ -189,17 +188,16 @@ def resolve_vllm_automatic_limits(config: Mapping[str, Any]) -> dict[str, Any]:
     data = required_mapping(resolved, "data")
     agentic = required_mapping(resolved, "agentic")
     train = required_mapping(resolved, "train")
-    accelerator = required_mapping(train, "accelerator")
     text_config = _load_automatic_limit_text_config(model)
     data_parallel_size, tensor_parallel_size, max_observation_tokens = (
         _validate_automatic_limit_inputs(
-            data, rollout, agentic, train, accelerator, vllm
+            data, rollout, agentic, train, vllm
         )
     )
     kv_capacity = _automatic_kv_limit(
         data, rollout, agentic, vllm, text_config, tensor_parallel_size, max_observation_tokens
     )
-    workload_capacity = _automatic_workload_capacity(train, accelerator, rollout, data_parallel_size)
+    workload_capacity = _automatic_workload_capacity(train, rollout, data_parallel_size)
     vllm["max_num_seqs"] = min(
         workload_capacity, kv_capacity, int(vllm["max_num_batched_tokens"])
     )
@@ -229,11 +227,11 @@ def _automatic_kv_limit(
 
 
 def _automatic_workload_capacity(
-    train: Mapping[str, Any], accelerator: Mapping[str, Any],
+    train: Mapping[str, Any],
     rollout: Mapping[str, Any], data_parallel_size: int,
 ) -> int:
     """Compute the number of generated children per rollout replica."""
-    trainer_dp_size = _trainer_data_parallel_size(accelerator)
+    trainer_dp_size = training_layout(train).dp_size
     global_children = (
         trainer_dp_size
         * int(train.get("prompt_batch_size", 1))

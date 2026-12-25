@@ -62,23 +62,27 @@ class PagedIndexer:
 
 @torch.no_grad()
 def verify_indexer_order(device: torch.device, heads: int) -> None:
-    """Reject LI kernels that drop large request-local IDs at a tied TopK boundary."""
+    """Check paged K addressing and the tied TopK boundary before capturing a graph."""
     # All 642 keys have equal scores. Select the last 512, then restore HP's ascending attention order.
     keys, topk = 642, 512
-    query = torch.zeros(1, 1, heads, 128, dtype=torch.bfloat16, device=device)
-    weights = query.new_zeros(1, 1, heads)
+    query = torch.ones(1, 1, heads, 128, dtype=torch.bfloat16, device=device)
+    weights = query.new_ones(1, 1, heads)
     offsets = torch.tensor([0, 1], dtype=torch.int32, device=device)
     expected = torch.arange(keys - topk, keys, device="cpu", dtype=torch.int32)
     for ratio in (1, 2):
         page = 128 // ratio
         count = (keys + page - 1) // page
-        data = query.new_zeros(count, page, 1, 128)
+        # Match vLLM's long KV offset and C1 scale plane or C2 SWA padding. A compact
+        # read through any gap scores higher than the zero keys and changes the winners.
+        storage = query.new_ones(count, page * (641 if ratio == 1 else 1024))
+        data = storage[:, page * 512:page * 640].view(count, page, 1, 128)
+        data.zero_()
         table = torch.arange(count, dtype=torch.int32, device=device).flip(0)[None]
         length = keys * ratio
         plan = PagedIndexer(offsets, offsets.new_full((1,), length), ratio, length)
         paged = plan.select(query, weights, KVPages(data, table), topk)
-        dense = lightning_indexer(query, data.view(1, -1, 128)[:, :keys], weights, ratio, topk,
+        dense = lightning_indexer(query, query.new_zeros(1, keys, 128), weights, ratio, topk,
                                   ((0, 1, 0, keys, 0),))
         if not all(torch.equal(ids[0, 0].cpu(), expected) for ids in (dense, paged)):
-            raise RuntimeError(f"Lightning Indexer C{ratio} failed the descending logical ID tie check. "
-                               "Rebuild the Arch22 BF16 kernel with arch22-indexer-topk.patch")
+            raise RuntimeError(f"Lightning Indexer C{ratio} failed the page stride or descending logical ID tie check. "
+                               "Check indexer-topk.patch and the matching host and kernel for key-stride.patch")

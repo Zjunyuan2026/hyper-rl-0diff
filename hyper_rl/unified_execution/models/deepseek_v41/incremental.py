@@ -125,10 +125,59 @@ class QueryBatch:
         return result.unsqueeze(0)
 
 
+class DecodeBatch:
+    """One query per request in a vLLM FULL bucket, including inactive rows.
+
+    Capacity bounds metadata shapes only. The paged kernels use live device
+    lengths and block tables, so no dense max-context key bank is materialized.
+    """
+
+    max_query = 1
+    needs_previous = True
+
+    def __init__(self, lengths: torch.Tensor, positions: torch.Tensor, capacity: int,
+                 *, swa_slots: torch.Tensor | None = None) -> None:
+        self.count = self.size = positions.numel()
+        if lengths.shape != positions.shape or positions.ndim != 1 or not self.size:
+            raise ValueError("Decode requires one device length per query")
+        if swa_slots is not None:
+            # The DP dummy has a synthetic length but no scheduler-owned slots.
+            # SWA owns every real token, including an incomplete C2 pair.
+            if swa_slots.shape != lengths.shape:
+                raise ValueError("Decode requires one SWA slot per query")
+            lengths = torch.where(swa_slots >= 0, lengths, 0)
+        self.positions = positions
+        self.lengths = lengths
+        self.max_length = capacity
+        self.live = lengths > 0
+        self.pending_mask = (lengths % 2 == 1).view(-1, 1, 1, 1)
+        self.requests = torch.arange(self.count, device=positions.device)
+        # HP appends the previous C2 row after all current rows. vLLM supplies
+        # skipped (-1) cache slots for pairs which have not completed yet.
+        self.pairs = PairRows(torch.stack((self.requests + self.size, self.requests), dim=1).flatten())
+
+    def engram(self, pages: torch.Tensor, table: torch.Tensor, ids: torch.Tensor,
+               depth: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Update only live history. Never follow stale page IDs from bucket padding."""
+        width = pages.size(1)
+        positions = torch.where(self.live, self.positions, 0)[:, None] - torch.arange(
+            depth, -1, -1, device=ids.device,
+        )
+        safe = positions.clamp_min(0)
+        blocks = table[self.requests[:, None], safe // width]
+        slots = torch.where(self.live[:, None], blocks, 0).long() * width + safe % width
+        flat = pages.view(-1)
+        dest = slots[:, -1].contiguous()
+        # Block zero is reserved by vLLM. Padded writes preserve its contents.
+        flat.index_copy_(0, dest, torch.where(self.live, ids.to(flat.dtype), flat.index_select(0, dest)))
+        tokens = flat.index_select(0, slots.flatten()).view_as(slots).long()
+        return tokens, (positions >= 0) & self.live[:, None]
+
+
 class PairState:
     """Read and commit the private ring rows used by an HP C2 source layer."""
 
-    def __init__(self, batch: QueryBatch, state: torch.Tensor, slots: torch.Tensor) -> None:
+    def __init__(self, batch: QueryBatch | DecodeBatch, state: torch.Tensor, slots: torch.Tensor) -> None:
         self.batch = batch
         self.state = state
         self.slots = slots
@@ -151,6 +200,12 @@ class PairState:
     def projections(self, projected: torch.Tensor) -> torch.Tensor:
         """Save only unfinished projections. HP handles the actual pooling and normalization."""
         result = self._append_previous(projected, 0)
+        if isinstance(self.batch, DecodeBatch):
+            updates = torch.zeros_like(self.previous)
+            for column, values in enumerate((projected, *self.rotary)):
+                updates[:, column, 0, :values.size(-1)].copy_(values[0])
+            self.state.index_copy_(0, self.slots, torch.where(self.batch.pending_mask, updates, self.previous))
+            return result
         pending = self.batch.pending
         if pending.numel():
             slots = self.slots.index_select(0, pending)

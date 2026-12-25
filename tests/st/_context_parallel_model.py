@@ -69,10 +69,11 @@ def recipe(args):
     train = config['train']
     prompt_batch = math.ceil(args.batch_size / config['rollout']['num_return_sequences'])
     train.update(prompt_batch_size=prompt_batch, micro_batch_size=1, response_mini_batch_size=args.batch_size)
-    train['accelerator'].update(tp=args.tp, cp=args.cp, ep=args.ep, dp_shard=args.dp,
-                                cpu_offload=True, sequence_parallel=args.sp)
+    train['world_size'] = args.tp * args.cp * args.dp
+    train['accelerator'].update(tp_size=args.tp, cp_size=args.cp, ep_size=args.ep, sequence_parallel=args.sp)
+    train['fsdp_config'].update(dp_shard_size=args.dp, enable_offload=True)
     if args.no_comm_fusion:
-        train['accelerator']['comm_fusion'] = False
+        train['fsdp_config']['comm_fusion'] = False
     train['optimizer']['lr'] = .001
     train['checkpoint']['output_dir'] = str(args.output / 'checkpoints')
     vllm = config['rollout']['vllm']

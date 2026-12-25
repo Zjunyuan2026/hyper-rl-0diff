@@ -57,7 +57,8 @@ class TestQwen35Runtime(unittest.TestCase):
         self.config = yaml.safe_load(recipe.read_text(encoding="utf-8"))
         self.config["model"].update(name="qwen3_5", registry_name="qwen3_8_27b",
                                     weights_path=str(self.path), tokenizer_path=str(self.path))
-        self.config["train"]["accelerator"].update(tp=1, ep=1, edp_shard=1)
+        self.config["train"]["accelerator"].update(tp_size=1, ep_size=1)
+        self.config["train"]["fsdp_config"]["edp_shard_size"] = 1
         self.config["rollout"]["vllm"].update(enable_expert_parallel=False, max_num_seqs=2)
         self.metadata = {
             "architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5",
@@ -92,9 +93,9 @@ class TestQwen35Runtime(unittest.TestCase):
         cases = [
             (("algorithm", "name"), "ppo", "GRPO only"),
             (("consistency", "enabled"), True, "consistency requires schema_version=1"),
-            (("train", "accelerator", "tp"), 2, "tp=1"),
-            (("train", "accelerator", "cp"), 2, "cp=1"),
-            (("train", "accelerator", "ep"), 2, "ep=1"),
+            (("train", "accelerator", "tp_size"), 2, "tp_size=1"),
+            (("train", "accelerator", "cp_size"), 2, "cp_size=1"),
+            (("train", "accelerator", "ep_size"), 2, "ep_size=1"),
             (("rollout", "vllm", "model_implementation"), "hyper", "native vLLM"),
             (("rollout", "vllm", "deployment"), "disjoint", "colocated"),
             (("rollout", "vllm", "enforce_eager"), False, "enforce_eager"),
@@ -119,14 +120,14 @@ class TestQwen35Runtime(unittest.TestCase):
         registration = build_model_registration(config)
         config["rollout"]["vllm"]["tool_call_parser"] = "qwen3_coder"
         validate_rollout_and_agentic(
-            config["rollout"], config["agentic"], config["train"]["accelerator"], registration,
+            config["rollout"], config["agentic"], config["train"], registration,
         )
         for parser in ("hermes", "qwen3_xml", "unreviewed"):
             with self.subTest(parser=parser):
                 config["rollout"]["vllm"]["tool_call_parser"] = parser
                 with self.assertRaisesRegex(ValueError, "tool_call_parser=qwen3_coder"):
                     validate_rollout_and_agentic(
-                        config["rollout"], config["agentic"], config["train"]["accelerator"], registration,
+                        config["rollout"], config["agentic"], config["train"], registration,
                     )
 
     def test_checkpoint_identity_is_strict(self) -> None:

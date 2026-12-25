@@ -37,7 +37,8 @@ export HYPER_RL_VLLM_LEADER_FIRST=1
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 mode=${MODE:-train}
 config=examples/gsm8k/configs/deepseek_v41_tiny_gsm8k_8npu.yaml
-args=("$config" "--train.accelerator.dp_shard=$dp" "--train.accelerator.tp=$tp" "--train.accelerator.cp=$cp_size"
+args=("$config" "--train.world_size=$world" "--train.fsdp_config.dp_shard_size=${DP_SHARD_SIZE:-$dp}"
+    "--train.accelerator.tp_size=$tp" "--train.accelerator.cp_size=$cp_size"
     "--rollout.vllm.data_parallel_size=$rdp" "--rollout.vllm.tensor_parallel_size=$rtp"
     "--rollout.vllm.context_parallel_size=$pcp_size"
     "--train.prompt_batch_size=$((prompts / dp))"

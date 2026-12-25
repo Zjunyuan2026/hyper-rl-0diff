@@ -20,12 +20,61 @@ from unittest.mock import Mock
 
 import torch
 
-from hyper_rl.unified_execution.models.deepseek_v41.incremental import PairState, QueryBatch
+from hyper_rl.unified_execution.models.deepseek_v41.incremental import DecodeBatch, PairState, QueryBatch
 from hyper_rl.unified_execution.models.deepseek_v41.rollout import incremental_config, reload_incremental_weights
 
 
 class TestIncremental(unittest.TestCase):
     """Exercise page boundaries, incomplete pairs, and reused prefixes."""
+
+    def test_decode_padding_and_pairs(self):
+        """Inactive rows may contain stale positions, pages and slots. Preserve the null block."""
+        lengths = torch.tensor([128, 129, 0, 0])
+        positions = torch.tensor([127, 128, 5000, 128])
+        batch = DecodeBatch(lengths, positions, 1152)
+        self.assertEqual(batch.pairs.rows.tolist(), [4, 0, 5, 1, 6, 2, 7, 3])
+        pages = torch.arange(4 * 128).reshape(4, 128).int()
+        untouched = pages[0].clone()
+        table = torch.tensor([[1, 0], [2, 3], [9999, 9999], [1, 2]])
+        tokens, valid = batch.engram(pages, table, torch.tensor([17, 18, 19, 20]), 2)
+        self.assertEqual(tokens[:2].tolist(), [[253, 254, 17], [382, 383, 18]])
+        self.assertEqual(valid.tolist(), [[True] * 3] * 2 + [[False] * 3] * 2)
+        self.assertTrue(torch.equal(pages[0], untouched))
+        state = torch.full((3, 4, 1, 8), 23.)
+        pair = PairState(batch, state, torch.tensor([2, 1, 0, 0]))
+        rotary = torch.ones(1, 4, 4)
+        saved, _ = pair.embeddings((rotary, -rotary))
+        self.assertTrue(saved.eq(23).all())
+        x = torch.arange(32).view(1, 4, 8).float()
+        gathered = pair.projections(x)
+        self.assertTrue(torch.equal(gathered[:, :4], x))
+        self.assertTrue(gathered[:, 4:].eq(23).all())
+        self.assertTrue(torch.equal(state[1, 0, 0], x[0, 1]))
+        self.assertTrue(state[1, 2, 0, :4].eq(-1).all())
+        self.assertTrue(state[[0, 2]].eq(23).all())
+
+    def test_idle_decode(self):
+        """A DP dummy can report a positive length without owning any slot."""
+        lengths = torch.tensor([1, 0, 0, 0])
+        pages = torch.full((3, 128), 7, dtype=torch.int32)
+        batch = DecodeBatch(lengths, torch.zeros(4, dtype=torch.long), 1152, swa_slots=torch.full((4,), -1))
+        self.assertFalse(batch.live.any())
+        self.assertFalse(batch.pending_mask.any())
+        self.assertEqual(lengths.tolist(), [1, 0, 0, 0])
+        _, valid = batch.engram(pages, torch.tensor([[1], [2], [1], [2]]), torch.arange(4), 2)
+        self.assertFalse(valid.any())
+        self.assertTrue(pages.eq(7).all())
+        slots = torch.tensor([128, 257, -1, -1])
+        real = DecodeBatch(lengths, torch.zeros(4, dtype=torch.long), 1152, swa_slots=slots)
+        self.assertEqual(real.live.tolist(), [True, False, False, False])
+        self.assertTrue(real.pending_mask[0].all())
+        with self.assertRaisesRegex(ValueError, "SWA slot"):
+            DecodeBatch(lengths, torch.arange(4), 1152, swa_slots=slots[:1])
+
+    def test_invalid_decode_size(self):
+        """The graph input contains exactly one token per physical request row."""
+        with self.assertRaisesRegex(ValueError, "one device length"):
+            DecodeBatch(torch.tensor([5]), torch.tensor([0, 1]), 1152)
 
     def test_private_pairs(self):
         """Match full-document pairs and first-token positions across odd page seams."""

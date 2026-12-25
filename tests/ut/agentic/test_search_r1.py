@@ -122,7 +122,7 @@ class SearchR1Tests(unittest.TestCase):
         self.assertIn("supporting_facts_json", config["data"]["metadata_columns"])
         self.assertEqual(config["agentic"]["codex"]["reward_callable"],
                          "examples.search_r1.reward:score_hotpotqa_answer")
-        self.assertEqual(config["train"]["accelerator"]["dp_shard"], 8)
+        self.assertEqual(config["train"]["world_size"], 8)
         self.assertEqual(config["train"]["response_mini_batch_size"],
                          config["train"]["prompt_batch_size"] * config["rollout"]["num_return_sequences"]
                          * config["agentic"]["max_turns"])

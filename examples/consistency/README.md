@@ -1,5 +1,7 @@
 # Qwen3 训推一致性验收
 
+[统一使用指南](../../hyper_rl/unified_execution/README.md) · [强一致性设计](../../hyper_rl/unified_execution/docs/architecture.md)
+
 每个用例运行两步 GRPO。在每次 Actor 更新前，独立比较 rollout 和 Actor 对有效采样 token 给出的 log-prob；要求有效 token 数大于零、统计量有限、最大和平均绝对差均为零。两步均通过后，[验收入口](scripts/run_consistency.py) 写出包含 `passed: true` 的 JSON 报告。
 
 | 模型 | 设备 | 验收配置 |
@@ -9,6 +11,24 @@
 
 用例复用 GSM8K 的数据格式、Agent 和评分。完整模型的 native/unified 50 步训练命令及 reward 对照见 [GSM8K 训练示例](../gsm8k/README.zh.md)。
 
+## 三路动作审计
+
+下面的示例配方都使用 `old_log_prob_source: actor`。在 `run_consistency.py` 命令中增加 `--audit-actions`，
+会在每次更新前额外检查采样、Actor 重算和损失入口的 FP32 位模式，逐步报告 `sampled_version`、
+`audited_actions`、`bit_mismatches`。默认的两步配方可按数据量调整 `train.max_steps`。
+三路审计需要每步记录诊断，每个采样版本对应一次 optimizer 更新。性能测试应去掉审计选项。
+
+四层 MoE 默认用 `all_gather`。要在 TP2、DP2、EP4 下检查新的结果回传，可在准备好权重后执行
+
+```bash
+torchrun --standalone --nproc-per-node=4 examples/consistency/scripts/run_consistency.py \
+  examples/consistency/configs/qwen3_moe_4l_rl.yaml --audit-actions \
+  --consistency.moe_backend=all_gather_rs --report /results/rs/consistency.json
+```
+
+单独检查 HCCL 结果回传和 ACL 图回放可运行 `torchrun --standalone --nproc-per-node=4 -m tests.st._moe_slot_return`。
+该用例生成 Top-8 槽位，覆盖负零、来源为空和路由集中的情况，无需加载权重。
+
 ## Qwen3-4B
 
 [稠密 4B 配方](configs/qwen3_4b_rl.yaml) 使用完整 Qwen3-4B 权重，两张 NPU 同置运行两步 GRPO。默认训练 TP2/SP、推理 TP2，均为 BF16、Level 3 和 V4。PIK 的 `num_leaves: auto` 在此配置解析为 2，覆盖 Attention 的 `o_proj` 和 MLP 的 `down_proj`。在已安装 Hyper-RL 和 V4 的运行容器中，从仓库根目录运行：
@@ -17,7 +37,7 @@
 torchrun --standalone --local-addr=127.0.0.1 --nproc-per-node=2 \
   examples/consistency/scripts/run_consistency.py \
   examples/consistency/configs/qwen3_4b_rl.yaml \
-  --report /results/qwen3_4b_consistency.json
+  --audit-actions --report /results/qwen3_4b_consistency.json
 ```
 
 权重和数据分别挂载到 `/models/Qwen3-4B` 和 `/data/gsm8k`。
@@ -155,7 +175,7 @@ torchrun 之前调用 `python -m hyper_rl.utils.cpu_threads --config CONFIG --lo
 ## 配置与验证矩阵
 
 所有组合使用四张物理卡。训练的进程数为 `DP × TP × CP`，推理 worker 数为 `DP × TP × PCP`；
-不能只改一个并行度而忽略总 worker 数和 EP 整除约束。表中的 DP2 训练指 `dp_shard=2` 的 FSDP 数据并行。
+不能只改一个并行度而忽略总 worker 数和 EP 整除约束。表中的 DP2 由训练总进程数与 TP、CP、PP 推导，参数分片组大小独立设置。
 
 | 用例 | 配置 | 训练 | 推理 | 主要验证点 |
 | --- | --- | --- | --- | --- |
@@ -187,7 +207,7 @@ CONFIG="$base" RESULT_ROOT=/tmp/hyper-rl-consistency/A bash "$runner"
 
 # B：训练 FSDP2，推理开启 SP。
 CONFIG="$base" RESULT_ROOT=/tmp/hyper-rl-consistency/B bash "$runner" \
-  --train.accelerator.tp=2 --train.accelerator.dp_shard=2 \
+  --train.accelerator.tp_size=2 --train.fsdp_config.dp_shard_size=2 \
   --train.accelerator.sequence_parallel=false \
   --rollout.vllm.tensor_parallel_size=4 --rollout.vllm.data_parallel_size=1 \
   --rollout.vllm.sequence_parallel=true
@@ -210,7 +230,7 @@ CONFIG="$context" RESULT_ROOT=/tmp/hyper-rl-consistency/F bash "$runner" \
 
 # G：训练 CP1/FSDP2，推理仍为 PCP2。
 CONFIG="$context" RESULT_ROOT=/tmp/hyper-rl-consistency/G bash "$runner" \
-  --train.accelerator.cp=1 --train.accelerator.dp_shard=2
+  --train.accelerator.cp_size=1 --train.fsdp_config.dp_shard_size=2
 ```
 
 这些是可分别复现的验证组合，不表示一次启动会穷举全部拓扑。
@@ -218,7 +238,7 @@ F 提高调度上界，实际送入 MoE 的行数取决于 prompt、并发数和
 
 ## EP 与图模式对照
 
-两份训练配方均选择 HP 的 `GroupedExperts` 模块族。训练使用动态 AllToAll，推理使用 vLLM-Ascend 原生专家。TP、SP、PCP 与 DP 改变源行和专家的归属。对照 eager 与图模式时，可给上述命令增加 `--rollout.vllm.enforce_eager=true` 并更换结果目录。两种模式执行同一个专家入口。[MoE 实现](../../docs/unified_execution_guide.md#推理端的专家计算与图回放)
+两份训练配方均选择 HP 的 `GroupedExperts` 模块族。训练使用动态 AllToAll，推理用 vLLM-Ascend 路由打包和静态通信，两侧共用 HP 的专家计算。TP、SP、PCP 与 DP 改变源行和专家的归属。对照 eager 与图模式时，可给上述命令增加 `--rollout.vllm.enforce_eager=true` 并更换结果目录。两种模式执行同一个专家入口。[MoE 实现](../../docs/unified_execution_guide.md#推理端的专家计算与图回放)
 
 ## 检查结果
 
@@ -247,5 +267,14 @@ rg 'CONSISTENCY_CHECK|CONSISTENCY_PASS' "$RESULT_ROOT/run/train.log"
 | `Qwen3-MoE-4L/crop_manifest.json` | 裁剪权重的来源和校验信息 |
 
 默认短响应可能产生全零任务奖励，因此示例的成功不能单独证明非零梯度或学习效果。
-需要非零更新时使用下述测试夹具：它只提供明确的交替奖励，采样、模型计算、optimizer 和发布仍走真实路径。
+需要验证非零更新时，可给四层 MoE 的 `run_consistency.py` 示例追加以下两个覆盖项。
+[测试环境](../../tests/st/_deepseek_v41_reward_fixture.py)按组内样本编号返回固定奖励，保留原始正确性记录。
+它只适用于每题最多四个回答的单轮测试。真实采样、Actor 重算、反向和发布路径保持不变。
+
+```text
+--agentic.module_path=tests.st._deepseek_v41_reward_fixture --agentic.environment=deepseek_v41_reward_fixture
+```
+
+对两个专家后端分别检查 `train/gradient_norm`、`policy/version` 与报告中的 `audited_actions`。
+合成奖励只能证明更新链路受到测试。
 梯度正确性另由完整参数对照检查，不由两步采样概率检查代替。

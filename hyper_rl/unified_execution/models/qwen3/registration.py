@@ -32,6 +32,7 @@ _ATTENTION = "hyper_rl.unified_execution.models.qwen3.attention"
 FAMILIES = (
     ModelFamily(
         rollout_module=_ROLLOUT,
+        attention_backend="flash_attention_npu_v4",
         model_type="qwen3",
         vllm_architecture="HyperParallelQwen3ForCausalLM",
         execution_targets={
@@ -47,7 +48,9 @@ FAMILIES = (
     ),
     ModelFamily(
         rollout_module=_ROLLOUT,
+        attention_backend="flash_attention_npu_v4",
         model_type="qwen3_moe",
+        ep_backends=("all_gather", "all_gather_rs"),
         vllm_architecture="HyperParallelQwen3MoeForCausalLM",
         execution_targets={
             "causal_lm": "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeForCausalLM",

@@ -694,6 +694,8 @@ def test_trainer_sets_up_runtime_with_mocked_distributed_boundary(
         fsdp_config=SimpleNamespace(enable_offload=cpu_offload),
     )
     trainer._runtime_started = False
+    trainer.resolved_config.setdefault("train", {})["world_size"] = 2 * tp_size
+    monkeypatch.setattr(builder_module.dist, "get_world_size", lambda: 2 * tp_size)
     monkeypatch.setenv("LOCAL_RANK", "1")
     monkeypatch.setattr(
         builder_module,
@@ -1313,7 +1315,7 @@ def test_trainer_builds_required_models_optimizers_and_role_runtime(
         to_dict=lambda: {},
     )
     if reference_offload is not None:
-        trainer.resolved_config["train"]["accelerator"] = {"reference_cpu_offload": reference_offload}
+        trainer.resolved_config["train"]["reference_cpu_offload"] = reference_offload
     runtime_builder = Mock(return_value=reference_runtime)
     monkeypatch.setattr(builder_module, "build_runtime_config", runtime_builder)
     setups = []

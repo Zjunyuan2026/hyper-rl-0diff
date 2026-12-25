@@ -140,6 +140,9 @@ class ModelWeightAdapter:
 
     def _expert_slices(self, name: str, shape: Any) -> list[dict[str, Any]]:
         """Validate the public GroupedExperts layout before exposing its slices."""
+        if self._model.family == "deepseek_v41" and self._model.implementation == "unified":
+            # HP receives whole grouped projections and slices its own expert interval.
+            return []
         if (self._model.family not in ("qwen3_moe", "deepseek_v41", "deepseek_v4")
                 or not _EXPERT_WEIGHT_PATTERN.fullmatch(name)):
             return []

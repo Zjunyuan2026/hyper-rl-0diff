@@ -142,25 +142,29 @@ train:
     enabled: false
     min_gradient_norm: 0.0
     require_mixed_rewards: false
+  world_size: 2
   accelerator:
-    requires_grad_sync: true
-    reshard_after_backward: false
-    loss_parallel: false
+    tp_size: 1
+    cp_size: 1
+    pp_size: 1
     sequence_parallel: false
-    dp_replicate: 1
-    dp_shard: 2
-    tp: 1
-    cp: 1
-    pp: 1
+    loss_parallel: false
+  fsdp_config:
+    dp_shard_size: 2
+    edp_shard_size: 1
+    vdp_shard_size: 1
     reshard_after_forward: true
+    reshard_after_backward: false
+    requires_grad_sync: true
     comm_fusion: false
-    cpu_offload: true
-    activation_checkpoint: full
+    enable_offload: true
+    mix_precision:
+      param_dtype: bfloat16
+      reduce_dtype: float32
+      output_dtype: null
   mixed_precision:
     enabled: true
-    param_dtype: bfloat16
-    reduce_dtype: float32
-    output_dtype: null
+  activation_checkpoint: full
   optimizer:
     lr: 1.0e-06
     lr_min: 0.0

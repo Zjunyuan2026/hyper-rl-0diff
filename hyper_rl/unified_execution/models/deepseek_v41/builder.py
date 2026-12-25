@@ -29,10 +29,13 @@ from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import build_
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import model_factory
 
 from hyper_rl.unified_execution.batch_invariant import guard_training_numerics, initialize_batch_invariant
+from hyper_rl.unified_execution.models.deepseek_v41.engram import with_frozen_engram
+from hyper_rl.unified_execution.models.deepseek_v41.host_lookup import shared_factory
+from hyper_rl.unified_execution.models.deepseek_v41.shared_engram import SharedTables
 from hyper_rl.unified_execution.modules.compressed_sparse_attention import bind_csa2_layout
 from hyper_rl.unified_execution.ops.attention.paged_indexer import verify_indexer_order
 from hyper_rl.unified_execution.ops.attention.paged_sparse_mla import PagedSparseMLA
-from hyper_rl.unified_execution.modules.shifted_mhc import bind_mhc_tiles
+from hyper_rl.unified_execution.modules.shifted_mhc import bind_final_mhc, bind_mhc_tiles
 
 
 _NATIVE = dict.fromkeys((
@@ -50,16 +53,29 @@ _ASCEND_BF16 = {
 }
 
 
-def _bind_layer(layer: nn.Module, capacity: int, core: PagedSparseMLA | None,
-                indexer_backend: str, fused: bool) -> None:
-    bind_csa2_layout(layer.self_attn, capacity, core=core, indexer_backend=indexer_backend)
-    if fused and not isinstance(layer.mlp.gate, MegaGateModule):
+def check_fused_layer(layer: nn.Module) -> None:
+    """Require the same HP Gate and shifted mHC implementations on both roles."""
+    if not isinstance(layer.mlp.gate, MegaGateModule):
         raise RuntimeError("Expected HP MegaGate for the DS4.1 ascend_bf16 backend")
-    for mhc in (layer.attn_hc, layer.ffn_hc):
-        if not fused:
-            bind_mhc_tiles(mhc)
-        elif not isinstance(mhc, MegaShiftedPipelinedMhcModule):
-            raise RuntimeError("Expected HP MegaMHC for the DS4.1 ascend_bf16 backend")
+    if not all(isinstance(mhc, MegaShiftedPipelinedMhcModule) for mhc in (layer.attn_hc, layer.ffn_hc)):
+        raise RuntimeError("Expected HP MegaMHC for the DS4.1 ascend_bf16 backend")
+
+
+def select_backends(*, fused: bool, indexer: str, attention: str) -> dict[str, str]:
+    """Install the role's HP operators before model construction and retain the expected selection."""
+    expected = dict(_NATIVE, dsa_indexer=indexer, deepseek_sparse_attention=attention)
+    if fused:
+        expected.update(_ASCEND_BF16)
+    ops.set_backends({**ops.get_backends(), **expected})
+    return expected
+
+
+def guard_backends(model: nn.Module, expected: dict[str, str], device: torch.device) -> None:
+    """Fail on process-wide numerical policy changes, including calls directly into the decoder."""
+    model.model.register_forward_pre_hook(partial(_check_backends, expected=expected))
+    if device.type == "npu":
+        bind_final_mhc(model.model)
+        guard_training_numerics(model.model, {})
 
 
 def _check_backends(_module: nn.Module, _args: tuple, *, expected: dict[str, str]) -> None:
@@ -71,8 +87,9 @@ def _check_backends(_module: nn.Module, _args: tuple, *, expected: dict[str, str
 def build_deepseek_v41(config: dict[str, Any], engram_assets_path: str | Path, *, capacity: int,
                        device: str | torch.device, attention_backend: str = "native",
                        indexer_backend: str = "native", fusion_backend: str = "native",
-                       swa_backend: str = "explicit", rollout_experts: Any = None) -> nn.Module:
-    """Build one independent role from the same HP recipe, preserving all HP state keys.
+                       swa_backend: str = "explicit", rollout_experts: Any = None,
+                       shared_tables: SharedTables | None = None) -> nn.Module:
+    """Build one independent role from the same HP recipe, preserving HP parameter names.
 
     Args:
         config: The model.config mapping in HP's text recipe, with auxiliary objectives disabled.
@@ -83,6 +100,7 @@ def build_deepseek_v41(config: dict[str, Any], engram_assets_path: str | Path, *
         indexer_backend: HP dsa_indexer backend shared by both roles, native or cann.
         fusion_backend: Use native HP or the shared ascend_bf16 MegaGate, MegaMHC and NPU ops.
         swa_backend: For paged BF16, use explicit indices or aligned implicit windows matching HP training.
+        shared_tables: External frozen tables for the unified vLLM worker.
         rollout_experts: Optional worker-side factory for a sharded checkpoint load.
     """
     device = torch.device(device)
@@ -132,24 +150,36 @@ def build_deepseek_v41(config: dict[str, Any], engram_assets_path: str | Path, *
         if "910B" not in torch.npu.get_device_name(device):
             raise ValueError("Paged Lightning Indexer currently supports Ascend 910B only")
         verify_indexer_order(device, config["index_n_heads"])
-    expected = dict(_NATIVE, dsa_indexer=indexer_backend)
-    if fused:
-        expected.update(_ASCEND_BF16)
-    ops.set_backends({**ops.get_backends(), **expected})
+    expected = select_backends(fused=fused, indexer=indexer_backend, attention="native")
     # Rollout EP reuses the HP gate and shared expert, with a different routed expert transport.
     builder = model_factory(dict(use_mega_moe=False, use_mega_mhc=fused, use_mega_gate=fused))
-    if rollout_experts is None:
-        model = builder(hp_config).to(device=device, dtype=torch.bfloat16)
+    if shared_tables is not None:
+        builder = shared_factory(builder, shared_tables, rollout=True)
     else:
+        builder = with_frozen_engram(builder)
+    if rollout_experts is not None:
         model = rollout_experts.build(builder, hp_config)
+    elif shared_tables is not None:
+        from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
+
+        with torch.device("meta"):
+            model = builder(hp_config)
+        model.to(dtype=torch.bfloat16).to_empty(device=device)
+        rebuild_materialized_state(model, MaterializationContext(reason="checkpoint_load", device=device))
+        model.to(dtype=torch.bfloat16)
+    else:
+        model = builder(hp_config).to(device=device, dtype=torch.bfloat16)
     for layer in model.model.layers:
-        _bind_layer(layer, capacity, core, indexer_backend, fused)
+        bind_csa2_layout(layer.self_attn, capacity, core=core, indexer_backend=indexer_backend)
+        if fused:
+            check_fused_layer(layer)
+        else:
+            bind_mhc_tiles(layer.attn_hc)
+            bind_mhc_tiles(layer.ffn_hc)
     model.unified_capacity = capacity
     model.unified_attention_backend = attention_backend
     model.unified_swa_backend = swa_backend
     model.unified_indexer_backend = indexer_backend
     model.unified_fusion_backend = fusion_backend
-    model.model.register_forward_pre_hook(partial(_check_backends, expected=expected))
-    if device.type == "npu":
-        guard_training_numerics(model.model, {})
+    guard_backends(model, expected, device)
     return model

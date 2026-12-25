@@ -22,6 +22,7 @@ from unittest.mock import Mock
 import torch
 
 from hyper_rl.unified_execution.models.deepseek_v41.rollout import incremental_config
+from hyper_rl.unified_execution.vllm.moe.schedule import DPSchedule
 from hyper_rl.unified_execution.models.deepseek_v41.moe_graph import MoEGraph, graph_sizes
 
 
@@ -67,6 +68,21 @@ class TestMoEGraph(unittest.TestCase):
         self.assertTrue(torch.equal(result, x))
         self.assertEqual(self.graph.stats, Counter(replays=2, padded=1, padding_rows=1))
         self.graph._original.assert_not_called()
+
+    @torch.no_grad()
+    def test_common_dp_bucket(self):
+        """A single decode follows the remote prefill bucket, including a shared eager fallback."""
+        graph = self.graph
+        graph.schedule = DPSchedule(5, torch.device("cpu"))
+        x = torch.ones(1, 1, 3)
+        for extent in (3, 4):
+            graph.schedule.prepare(1, extent)
+            self.assertTrue(torch.equal(graph.forward(x), x))
+            self.assertIs(graph._wrapper.call_args.args[0], graph._buffers[4])
+        graph.schedule.prepare(1, 5)
+        graph.forward(x)
+        graph._original.assert_called_once_with(x, input_ids=None)
+        self.assertEqual(graph.stats, Counter(replays=2, padded=2, padding_rows=6, eager=1))
 
     @torch.no_grad()
     def test_eager_preserves_arguments(self):

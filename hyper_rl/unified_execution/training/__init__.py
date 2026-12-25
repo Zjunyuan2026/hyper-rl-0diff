@@ -12,4 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""HP training adapters for grouped-query attention and experts."""
+"""Bind a built HP role to the same execution contract as its rollout worker."""

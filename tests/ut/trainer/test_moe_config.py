@@ -84,7 +84,7 @@ def test_16npu_moe_recipe_separates_update_and_rollout_residency(moe_config, tmp
 
     config = resolve_vllm_automatic_limits(resolve_unified_execution_config(recipe))
     validate_config(config, build_algorithm(config["algorithm"]))
-    assert config["train"]["accelerator"]["offload_during_rollout"] is True
+    assert config["train"]["offload_during_rollout"] is True
     assert config["rollout"]["vllm"]["gpu_memory_utilization"] == 0.8
     assert config["rollout"]["vllm"].get("kv_cache_memory_bytes") is None
     assert config["rollout"]["vllm"]["max_num_seqs"] == 128
@@ -101,10 +101,10 @@ def test_16npu_moe_recipe_separates_update_and_rollout_residency(moe_config, tmp
     (("rollout", "vllm", "model_implementation"), "hyper", "colocated native"),
     (("rollout", "vllm", "enable_eplb"), True, "enable_eplb"),
     (("rollout", "vllm", "enable_expert_parallel"), "true", "boolean"),
-    (("train", "accelerator", "ep"), True, "positive integer"),
-    (("train", "accelerator", "ep"), 3, "divide training world_size"),
-    (("train", "accelerator", "ep"), 1, "edp_shard requires ep"),
-    (("train", "accelerator", "edp_shard"), 0, "positive integer"),
+    (("train", "accelerator", "ep_size"), True, "positive integer"),
+    (("train", "accelerator", "ep_size"), 3, "ep_size"),
+    (("train", "accelerator", "ep_size"), 1, "edp_shard_size requires ep_size"),
+    (("train", "fsdp_config", "edp_shard_size"), 0, "positive integer"),
     (("consistency", "enabled"), True, "consistency requires schema_version"),
 ])
 def test_moe_rejects_unsupported_runtime(moe_config: dict, path: tuple, value: object, error: str) -> None:

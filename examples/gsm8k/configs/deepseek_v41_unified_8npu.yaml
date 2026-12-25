@@ -1,0 +1,190 @@
+# Ascend 910B, cropped HP checkpoint. Two prompt groups, four CP ranks per group, eight rollout queues.
+# See hyper_rl/unified_execution/models/deepseek_v41/README.md for operator environments.
+consistency:
+  schema_version: 1
+  mode: batch_invariant
+  attention_backend: sparse_flash_mla
+  moe_backend: mc2
+  batch_invariant:
+    provider: torch_npu_level3
+    fill_uninitialized_memory: false
+model:
+  training_backend: deepseek_v41_ascend_bf16
+  indexer_backend: cann
+  engram_storage: shared_host
+  registry_name: deepseek_v41
+  name: deepseek_v41
+  weights_path: /models/ds41-hp
+  tokenizer_path: /models/ds41-hp
+  attn_implementation: eager
+  config_overrides: null
+data:
+  train_path: /data/gsm8k/train.parquet
+  test_path: /data/gsm8k/test.parquet
+  prompt_column: prompt
+  answer_column: reward_model
+  prompt_instruction: Let's think step by step and output the final answer after "####".
+  max_prompt_length: 960
+  max_train_samples: 64
+  shuffle: false
+  num_workers: 0
+  prefetch_factor: null
+  pin_memory: false
+rollout:
+  engine: vllm
+  num_return_sequences: 8
+  max_new_tokens: 12
+  ignore_eos: true
+  temperature: 1.0
+  top_p: 1.0
+  top_k: -1
+  seed: 45
+  vllm:
+    deployment: colocated
+    sleep_level: 2  # Republish all mutable weights. Frozen Engram tables stay resident.
+    enable_expert_parallel: true
+    async_scheduling: false
+    seed: 41
+    compilation_config:
+      mode: 0
+      cudagraph_mode: FULL_DECODE_ONLY
+      cudagraph_capture_sizes: [1, 2, 4]
+      cudagraph_num_of_warmups: 1
+    data_parallel_size: 8
+    port: 18501
+    model_implementation: unified
+    model_path: /models/ds41-hp-paged
+    tensor_parallel_size: 1
+    context_parallel_size: 1
+    weight_sync:
+      strategy: full_gather
+      bucket_size_mb: 64
+    dtype: bfloat16
+    trust_remote_code: false
+    enforce_eager: false
+    batch_invariant: false
+    enable_prefix_caching: true
+    enable_chunked_prefill: true
+    gpu_memory_utilization: 0.42
+    max_model_len: 1152
+    block_size: 128
+    max_num_seqs: 4
+    max_num_batched_tokens: 257
+    logprobs_mode: raw_logprobs
+    startup_timeout: 1200
+    request_timeout: 600
+    disable_log_stats: true
+    task_queue_enable: 1
+    server_hccl_if_base_port: 62600
+    server_hccl_npu_socket_port_range: 62600-62799
+  collect_log_probs: true
+agentic:
+  module_path: examples.gsm8k.agent
+  environment: gsm8k_tools
+  interaction_mode: single_turn
+  max_turns: 1
+  max_observation_tokens: 0
+  protocol: json_function_call
+  apply_chat_template: false
+  max_episode_tokens: null
+  tool_timeout_seconds: 5.0
+  tool_max_concurrency: 2
+  tool_max_calls_per_turn: 2
+evaluation:
+  enabled: false
+  batch_size: 64
+  max_samples: 100
+  max_new_tokens: 12
+  temperature: 0.0
+  top_p: 1.0
+  top_k: -1
+  do_sample: false
+  log_samples: 0
+  progress_steps: 0
+  at_end: false
+  before_train: false
+  every_n_steps: 1000
+algorithm:
+  name: grpo
+  advantage_epsilon: 1.0e-06
+  clip_ratio_low: 0.2
+  clip_ratio_high: 0.2
+  clip_ratio_c: 3.0
+  kl_coef: 0.0
+  kl_type: low_var_kl
+  loss_aggregation: token-mean
+train:
+  token_log_probs_mode: dense
+  model_init_cpu_threads: 8
+  max_steps: 12
+  seed: 42
+  prompt_batch_size: 1
+  micro_batch_size: 1
+  response_mini_batch_size: 8
+  policy_update_epochs: 1
+  init_device: meta
+  comm_backend: hccl
+  learning_gate:
+    enabled: false
+    min_gradient_norm: 0.0
+    require_mixed_rewards: false
+  world_size: 8
+  accelerator:
+    tp_size: 1
+    cp_size: 4
+    ep_size: 8
+    vp_size: 8  # Training VP owners share the same CPU backing with rollout.
+    pp_size: 1
+    sequence_parallel: false
+    loss_parallel: false
+  fsdp_config:
+    dp_shard_size: 8
+    edp_shard_size: 1
+    vdp_shard_size: 1
+    reshard_after_forward: true
+    comm_fusion: false
+    enable_offload: false
+    mix_precision:
+      param_dtype: bfloat16
+      reduce_dtype: float32
+      output_dtype: null
+  mixed_precision:
+    enabled: true
+  activation_checkpoint: "off"
+  reference_cpu_offload: false
+  offload_during_rollout: true
+  optimizer:
+    lr: 1.0e-05
+    lr_min: 0.0
+    lr_decay_style: constant
+    lr_warmup_ratio: 0.0
+    weight_decay: 0.01
+    max_grad_norm: 1.0
+    eps: 1.0e-08
+    betas:
+    - 0.9
+    - 0.999
+    foreach: null
+    fp32_main_params: true
+    no_decay_params: []
+  checkpoint:
+    load_path: null
+    output_dir: /results/ds41_unified_cp4_vp8
+    save_steps: 0
+    save_final: false
+    verify_reload: false
+  old_log_prob_source: actor
+  gradient_sync_each_micro_batch: true
+  balance_dp_tokens: false
+  plan_overrides: []
+logging:
+  backends:
+  - console
+  project_name: hyper-rl
+  experiment_name: ds41_unified_cp4_vp8_gsm8k
+  log_steps: 1
+  log_samples: 0
+  wandb:
+    mode: disabled
+    entity: null
+    directory: /results/wandb

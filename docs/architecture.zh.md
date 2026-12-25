@@ -29,6 +29,44 @@
 | 权重发布及 IPC/HCCL 传输 | `hyper_rl/weight_sync/` |
 | CPU producer、版本化样本、partial service | `hyper_rl/async_runtime/` |
 
+## 计算并行与参数分片
+
+Hyper-RL 在 [配置预检](../hyper_rl/config/parallel.py) 和 HP 建模时使用同一个拓扑解析器。
+`train.world_size` 表示训练进程总数，供离线预检使用。省略时读取 torchrun 的全局 `WORLD_SIZE`，单进程默认 1。
+实际启动的进程数必须与配置相符。推理仍由 `rollout.vllm` 单独配置。
+
+以下片段展示 DS4.1 八卡 Actor 的两个网格。省略模型、优化器等其他配置。
+
+```yaml
+train:
+  world_size: 8
+  accelerator:
+    tp_size: 1
+    cp_size: 4
+    pp_size: 1
+    ep_size: 8
+    vp_size: 8
+  fsdp_config:
+    dp_shard_size: 8
+    edp_shard_size: 1
+    vdp_shard_size: 1
+    enable_offload: false
+    mix_precision:
+      param_dtype: bfloat16
+      reduce_dtype: float32
+```
+
+- **数据和计算。** HP 由 `world_size / (tp_size × cp_size × pp_size)` 推导 DP。上例中两个 DP 组各处理一份数据，
+  每组四张卡共同处理同一序列。每轮提示词数为 `DP × train.prompt_batch_size`。EP 和 VP 复用已有设备。
+- **模型状态。** 稠密参数的分片组大小必须整除 `DP × CP`。上例为 1 个副本、每份分 8 片。
+  将 `dp_shard_size` 改成 2 就得到 4 个副本、每份分 2 片，逻辑 DP 和批量均不变。
+  专家与 Engram 表分别在 EP 和 VP 划分后的同一所有者之间做额外分片。
+- **迁移。** 旧配置的进程数为 `dp_replicate × dp_shard × tp × cp × pp`。把结果写入 `train.world_size`，
+  将原有分片大小写入 `train.fsdp_config`。计算轴采用 HP 的 `*_size` 名称，直接从 YAML 删除旧字段。
+  `train.mixed_precision.enabled` 保留原开关语义，计算和归约精度移入 `train.fsdp_config.mix_precision`。
+  `train.activation_checkpoint`、`train.reference_cpu_offload` 与 `train.offload_during_rollout` 独立配置。
+  恢复各卡独立保存的优化器状态需要相同的计算与存储拓扑。
+
 ## 控制面
 
 配置先验证算法、模型、设备拓扑和路径，再启动分布式环境。启动失败与训练失败都通过 `RunLifecycle` 清理已拥有的资源，保留原始异常。

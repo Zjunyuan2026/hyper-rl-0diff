@@ -21,6 +21,7 @@ Qwen3 adapter and explicit DistributedSetup declarations.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from functools import wraps
 from typing import Any
@@ -161,10 +162,11 @@ class _Qwen3FSDP2Manager(FSDP2Manager):
     """Restore Qwen3 parameter identity at the existing FSDP entry boundary."""
 
     def parallelize(self, model: Any, source_shard_info: Any = None,
-                    ignored_params: set[Any] | None = None) -> Any:
+                    ignored_params: set[Any] | None = None, placement_factory: Callable | None = None) -> Any:
         """Retie this Qwen3 instance before the shared FSDP manager wraps it."""
         restore_tied_parameter(model)
-        return super().parallelize(model, source_shard_info=source_shard_info, ignored_params=ignored_params)
+        return super().parallelize(model, source_shard_info=source_shard_info, ignored_params=ignored_params,
+                                   placement_factory=placement_factory)
 
 
 class Qwen3AutoModel(HyperAutoModelForCausalLM):

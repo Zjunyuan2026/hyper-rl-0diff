@@ -27,6 +27,7 @@ import yaml
 from hyper_rl.config.loader import load_config
 from hyper_rl.trainer.build import build_trainer
 from hyper_rl.trainer.distributed import run_synchronized
+from hyper_rl.unified_execution.training.audit import install_action_audit, validate_audit_recipe
 
 
 def check_metrics(metrics: dict[str, float]) -> dict[str, float]:
@@ -52,10 +53,13 @@ def check_metrics_on_all_ranks(metrics: dict[str, float]) -> dict[str, float]:
     )
 
 
-def run(config: dict[str, Any], report_path: Path) -> None:
+def run(config: dict[str, Any], report_path: Path, *, audit_actions: bool = False) -> None:
     """Observe production diagnostics without changing tokens, rewards or numerical paths."""
-    if config["train"]["max_steps"] != 2 or config["logging"]["log_steps"] != 1:
-        raise ValueError("This example requires max_steps=2 and log_steps=1")
+    steps = config["train"]["max_steps"]
+    if steps < 1 or config["logging"]["log_steps"] != 1:
+        raise ValueError("This example requires positive max_steps and log_steps=1")
+    if audit_actions:
+        validate_audit_recipe(config)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     if int(os.environ.get("RANK", "0")) == 0 and report_path.exists():
         report_path.unlink()
@@ -64,11 +68,13 @@ def run(config: dict[str, Any], report_path: Path) -> None:
     trainer = build_trainer(config)
     prepare = trainer.targets.prepare
     checks = []
+    if audit_actions:
+        install_action_audit(trainer, checks)
 
     def _checked_prepare(rollout, collect_diagnostics, timings):
         if rollout.rollout_log_probs is None:
             raise RuntimeError("Independent rollout sampling log probabilities are required")
-        experience, metrics = prepare(rollout, collect_diagnostics, timings) # The prepare function will continue to be executed
+        experience, metrics = prepare(rollout, collect_diagnostics, timings)
         observed = check_metrics_on_all_ranks(metrics)
         checks.append({"step": trainer.state.global_step + 1, **observed})
         if int(os.environ.get("RANK", "0")) == 0:
@@ -78,10 +84,12 @@ def run(config: dict[str, Any], report_path: Path) -> None:
     # This example adds an observation gate at the existing pre-update boundary.
     trainer.targets.prepare = _checked_prepare
     trainer.train()
-    if trainer.state.global_step != 2 or [check["step"] for check in checks] != [1, 2]:
-        raise RuntimeError("The normal RL loop did not complete and verify both updates")
+    if trainer.state.global_step != steps or [check["step"] for check in checks] != list(range(1, steps + 1)):
+        raise RuntimeError("The RL loop did not complete and verify all requested updates")
+    if audit_actions and any("audited_actions" not in check for check in checks):
+        raise RuntimeError("Missing loss-input audit for a completed update")
     if int(os.environ.get("RANK", "0")) == 0:
-        report = {"passed": True, "completed_steps": 2, "checks": checks,
+        report = {"passed": True, "completed_steps": steps, "checks": checks, "audit_actions": audit_actions,
                   "training": config["train"]["accelerator"],
                   "rollout": config["rollout"]["vllm"],
                   "scope": "sampled-token log probabilities before each optimizer update"}
@@ -94,9 +102,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config")
     parser.add_argument("--report", type=Path, default=Path("/results/run/consistency.json"))
+    parser.add_argument("--audit-actions", action="store_true",
+                        help="Check sampled, recomputed and differentiable FP32 scores bitwise before each update")
     args, overrides = parser.parse_known_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-    run(load_config(args.config, overrides), args.report)
+    run(load_config(args.config, overrides), args.report, audit_actions=args.audit_actions)
 
 
 if __name__ == "__main__":

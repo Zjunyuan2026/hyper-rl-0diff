@@ -40,10 +40,13 @@ _PAGED = "vllm-ascend/arch22/sparse_flash_mla"
 _PAGED_BASE = ("csa-metadata.patch", "ordered-kv.patch")
 
 SERIES = {
+    "vllm-shutdown": PatchSeries("vllm/runtime", "ced6857a", ("idle-shutdown.patch",)),
     "train-explicit": PatchSeries(_TRAIN, "0b080751", ("smla-level3.patch",)),
     "train-aligned": PatchSeries(_TRAIN, "0b080751", ("csa-only.patch",)),
     "paged-explicit": PatchSeries(_PAGED, "c09d3e20b", _PAGED_BASE),
     "paged-aligned": PatchSeries(_PAGED, "c09d3e20b", _PAGED_BASE + ("aligned-swa.patch",)),
     "indexer": PatchSeries("cann-opp/arch22/lightning_indexer_v2", "9.2.1", ("indexer-topk.patch",)),
+    "indexer-stride": PatchSeries("ops-transformer/arch22/lightning_indexer_v2", "0b080751", ("key-stride.patch",)),
     "mega-moe": PatchSeries("ops-transformer/arch22/mega_moe", "0b080751", ("disable-shufflek-bf16.patch",)),
+    "mhc-decode": PatchSeries("hyper-multicore/arch22/mega_mhc", "716051ac", ("decode-schedule.patch",)),
 }

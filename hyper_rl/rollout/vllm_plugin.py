@@ -21,7 +21,7 @@ from importlib.metadata import version as package_version
 from hyper_rl.weight_sync.vllm_worker import install_vllm_weight_sync_hooks
 from hyper_rl.tool_protocol.protocol import install_tool_evidence
 from hyper_rl.rollout.sampler import install_partial_prefill_rng_fix
-from hyper_rl.unified_execution.models import model_families
+from hyper_rl.unified_execution.models import model_families, resolve_runtime_symbol
 
 _SUPPORTED_RUNTIMES = {
     ("0.22.1", "0.22.1rc1"),
@@ -48,6 +48,10 @@ def install_runtime_hooks() -> None:
         # vLLM is optional in training/configuration-only processes.
         from vllm import ModelRegistry  # pylint: disable=C0415
         for family in model_families():
+            if family.checkpoint_registration:
+                if installed == "0.30.0":
+                    resolve_runtime_symbol(family.checkpoint_registration)(ModelRegistry)
+                continue
             architecture = family.vllm_architecture
             ModelRegistry.register_model(
                 architecture, f"hyper_rl.unified_execution.vllm.entrypoints:{architecture}",

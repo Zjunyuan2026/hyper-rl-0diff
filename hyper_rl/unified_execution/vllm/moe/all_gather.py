@@ -14,8 +14,7 @@
 # ============================================================================
 """Ascend BF16 Qwen3 MoE stages with slot-ordered output on each source rank."""
 
-from dataclasses import replace
-from math import gcd
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import torch
@@ -24,25 +23,7 @@ from torch.nn import functional as F
 
 from hyper_parallel.components.ops import moe_token_unpermute
 from hyper_rl.unified_execution.ops.moe.routing import ExpertLayout
-
-
-def expert_source_ranks(owners: list[int], domain: list[int], tp_size: int, sp: bool,
-                      rank: int) -> list[int]:
-    """Find the EP ranks holding distinct token rows for this TP lane.
-
-    HP flattens DP × PCP × TP into consecutive expert groups. Only ranks in
-    the same TP plane may replicate rows. SP makes every TP lane a source.
-    Each row of this grid has identical tokens and each column covers every
-    source. Non-contiguous placements can always treat every rank as a source.
-    """
-    if rank not in owners or not set(owners).issubset(domain):
-        raise ValueError("Published expert shard is outside the native worker domain")
-    width = 1 if sp else gcd(len(owners), tp_size)
-    start = domain.index(owners[0])
-    if start % width or owners != domain[start:start + len(owners)]:
-        width = 1
-    index = owners.index(rank)
-    return owners[index % width::width]
+from hyper_rl.unified_execution.vllm.moe.collectives import check_replica_group, expert_source_ranks, return_slots
 
 
 def _row_group(ranks, available):
@@ -55,28 +36,24 @@ def _row_group(ranks, available):
     return dist.new_group(ranks, use_local_synchronization=True)
 
 
-class InputMajorWeights(NamedTuple):
-    """Native BF16 kernel interface, backed by HP's published local tensors."""
+class ExpertWeights(NamedTuple):
+    """HP logical weight views with contiguous input-major storage for GMM."""
 
-    w13_weight: torch.Tensor
-    w2_weight: torch.Tensor
+    gate_up_proj: torch.Tensor
+    down_proj: torch.Tensor
 
 
 class AllGather(torch.nn.Module):
     """Share EP communication resources and Ascend expert kernels across the worker's layers.
 
     The Qwen3 router is shared with training. Each call reads the active HP
-    layer's [E,H,2I] and [E,I,H] tensors.
+    layer's [E,2I,H] and [E,H,I] logical projections.
     """
 
-    def __init__(self, config: Any, group: Any, topology: Any) -> None:
+    def __init__(self, config: Any, group: Any, topology: Any, backend_name: str, compute_experts: Callable) -> None:
         """Initialize the optional vLLM backend inside its inference worker."""
         # pylint: disable=import-outside-toplevel
         from vllm.distributed import get_dp_group, get_ep_group, get_pcp_group, get_tp_group
-        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-        from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig, get_routing_method_type
-        from vllm.model_executor.layers.fused_moe.layer import make_parallel_config
-        from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 
         super().__init__()
         hf = config.model_config.hf_text_config
@@ -92,6 +69,12 @@ class AllGather(torch.nn.Module):
         sources = expert_source_ranks(owners, get_ep_group().ranks, topology.tp_size,
                                       topology.sequence_parallel, owners[rank])
         tp = get_tp_group()
+        self.replica_group = None
+        if backend_name == "all_gather_rs":
+            check_replica_group(owners, sources, tp.ranks, owners[rank])
+            self.replica_group = tp.device_group
+        elif backend_name != "all_gather":
+            raise ValueError(f"Unknown AllGather backend {backend_name}")
         available = [self.group, tp.device_group]
         if topology.dp_size > 1:
             available.append(get_dp_group().device_group)
@@ -102,25 +85,14 @@ class AllGather(torch.nn.Module):
         self.sharded_rows = len(sources) == size
         self.source_count = len(sources)
         self.sp_size = topology.tp_size if topology.sequence_parallel else 1
-        self.common_source_rows = set(sources).issubset(get_tp_group().ranks)
+        self.common_source_rows = set(sources).issubset(tp.ranks)
         self.dp_size = topology.dp_size
 
-        # Only the FFN consumes this config. Each rank owns complete expert
-        # matrices; routing uses HP's EP rank (which can be a native subgroup).
-        parallel = make_parallel_config(None, None, None, False, config.parallel_config)
-        parallel = replace(parallel, tp_size=1, tp_rank=0, ep_size=size, ep_rank=rank, use_ep=True)
-        self.config = FusedMoEConfig(
-            num_experts=hf.num_experts, experts_per_token=hf.num_experts_per_tok,
-            hidden_dim=hf.hidden_size, intermediate_size=hf.moe_intermediate_size,
-            num_local_experts=self.local_count, num_logical_experts=hf.num_experts,
-            activation=MoEActivation.SILU, device=config.device_config.device,
-            routing_method=get_routing_method_type("softmax", hf.num_experts_per_tok, hf.norm_topk_prob, None, False),
-            moe_parallel_config=parallel, in_dtype=config.model_config.dtype,
-            moe_backend=config.kernel_config.moe_backend, max_num_tokens=config.scheduler_config.max_num_batched_tokens,
-        )
-        self.method = AscendUnquantizedFusedMoEMethod(self.config)
+        # Reuse HP's GMM and activation including its intermediate BF16 rounding.
+        # The graph supplies the current layer's weights on every invocation.
+        self.compute_experts = compute_experts
 
-    def forward(self, layer: InputMajorWeights, x: torch.Tensor, ids: torch.Tensor,
+    def forward(self, layer: ExpertWeights, x: torch.Tensor, ids: torch.Tensor,
                 w: torch.Tensor, active: torch.Tensor | None) -> torch.Tensor:
         """Gather source rows, execute local experts and weight slots in HP router order."""
         if active is not None:
@@ -129,7 +101,7 @@ class AllGather(torch.nn.Module):
         if not rows and self.source_group is None:
             return torch.empty_like(x)
         packed, counts, routes, inverse, bucket = self.token_dispatch(x, ids)
-        values = self.compute_experts(packed, counts, layer.w13_weight, layer.w2_weight)
+        values = self.compute_experts(packed, counts, layer.gate_up_proj, layer.down_proj)
         slots = self.token_combine(values, routes, inverse, rows, bucket)
         # An empty source still participates when its peers have tokens for this rank.
         if not rows:
@@ -161,7 +133,7 @@ class AllGather(torch.nn.Module):
 
         if bucket > local_rows:
             states = F.pad(states, (0, 0, 0, bucket - local_rows))
-            ids = F.pad(ids, (0, 0, 0, bucket - local_rows), value=self.config.num_experts)
+            ids = F.pad(ids, (0, 0, 0, bucket - local_rows), value=self.layout.num_experts)
 
         # Send the raw int32 IDs in the same HCCL message as BF16 activations.
         # Reinterpreting preserves every ID bit, including the padding sentinel.
@@ -185,26 +157,10 @@ class AllGather(torch.nn.Module):
             states, ids, bucket = self._gather_source_rows(states, ids, get_forward_context())
 
         packed, inverse, counts, _ = DeviceOperator.npu_moe_init_routing(
-            states, ids, active_num=ids.numel(), expert_num=self.config.num_experts + 1,
+            states, ids, active_num=ids.numel(), expert_num=self.layout.num_experts + 1,
             active_expert_range=[self.first, self.first + self.local_count],
         )
         return packed, counts.long(), ids, inverse, bucket
-
-    def compute_experts(self, packed, counts, gate_up, down):
-        """Run the native grouped gate/up projection, SwiGLU and down projection on unweighted rows."""
-        # pylint: disable=import-outside-toplevel
-        from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights
-        from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
-        from vllm_ascend.ops.fused_moe.dataclass.moe_quant import MoEQuantParams
-        from vllm_ascend.ops.fused_moe.moe_mlp import apply_moe_mlp
-
-        inputs = MoEMlpComputeInput(
-            hidden_states=packed, group_list=counts, group_list_type=1, activation=self.config.activation,
-            weights=MoEWeights(w1=gate_up, w2=down), layer=InputMajorWeights(gate_up, down),
-            quant=MoEQuantParams(), dynamic_scale=None, topk_scales=None, fusion=False,
-        )
-        values, _ = apply_moe_mlp(inputs, self.method)
-        return values
 
     def token_combine(self, values, ids, inverse, local_rows, bucket):
         """Restore [T,K,H] unweighted slots and return them to the ranks owning their token rows."""
@@ -213,17 +169,6 @@ class AllGather(torch.nn.Module):
 
         slots = restore_slots(values, ids, inverse, self.first, self.local_count)
 
-        # Every slot has one contributing owner. Disjoint rows go straight
-        # to their source. TP replicas all need the same complete slots.
-        # Each slot has exactly one owner. Sum its BF16 bit pattern as an equal-width integer
-        # with zeros from the other ranks, preserving even negative zero.
-        payload = slots.view(torch.int16)
-        if self.sharded_rows:
-            local = slots.new_empty((bucket, ids.shape[1], values.shape[-1]))
-            dist.reduce_scatter_tensor(local.view(torch.int16), payload, group=self.group)
-            slots = local[:local_rows]
-        else:
-            dist.all_reduce(payload, group=self.group)
-            if self.source_group is not None:
-                slots = slots.narrow(0, self.source_index * bucket, local_rows)
-        return slots
+        local = return_slots(slots, bucket, self.source_index, self.group, sharded=self.sharded_rows,
+                             replicas=self.replica_group)
+        return local[:local_rows]

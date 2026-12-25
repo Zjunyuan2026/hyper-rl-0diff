@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Metadata for direct DS4.1 workers, independent of the distributed Trainer contract."""
+"""Metadata for HP checkpoint workers in vLLM and the distributed Trainer."""
 
 from ..registry import ModelFamily
 
@@ -21,6 +21,8 @@ _DS = "hyper_parallel.models.deepseek_v41.modeling_deepseek_v41"
 DEEPSEEK_V41 = ModelFamily(
     rollout_module="hyper_rl.unified_execution.models.deepseek_v41.rollout",
     model_type="deepseek_v41",
+    attention_backend="sparse_flash_mla",
+    ep_backends=("mc2", "cann_megamoe"),
     vllm_architecture="HyperParallelDeepseekV41ForCausalLM",
     execution_targets={
         "causal_lm": f"{_DS}.DeepseekV41ForCausalLM",
@@ -35,7 +37,7 @@ DEEPSEEK_V41 = ModelFamily(
     gqa_factory=None,
     row_projections=(),
     attention_output="o_b_proj",
-    in_process_only=True,
+    checkpoint_registration="hyper_rl.unified_execution.models.deepseek_v41.configuration.register_checkpoint",
 )
 
 FAMILIES = (DEEPSEEK_V41,)

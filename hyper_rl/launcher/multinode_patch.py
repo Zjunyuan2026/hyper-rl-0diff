@@ -116,13 +116,13 @@ def _replace_hook(owner, name, replacement):
 def _install_validation():
     """Set the supported rollout modes and validate local device ownership."""
 
-    def validate_colocated(vllm, accelerator, trainer_world_size, rollout_dp, rollout_tp):
+    def validate_colocated(vllm, fsdp, trainer_world_size, rollout_dp, rollout_tp):
         local_world = _local_world_size(trainer_world_size)
         if trainer_world_size <= 1:
             raise ValueError("Colocated rollout requires a multi-rank Trainer topology")
-        if not bool(accelerator.get("reshard_after_forward", True)):
+        if not bool(fsdp.get("reshard_after_forward", True)):
             raise ValueError(
-                "Colocated rollout requires train.accelerator.reshard_after_forward=true"
+                "Colocated rollout requires train.fsdp_config.reshard_after_forward=true"
             )
         if "visible_devices" in vllm:
             raise ValueError(
@@ -151,9 +151,7 @@ def _install_validation():
             # cannot span hosts. Disjoint rollouts (external server NPUs on
             # global rank 0's host) keep the same GRPO/EP boundaries.
             _validate_router_replay(config, model)
-            accelerator = validation.required_mapping(
-                validation.required_mapping(config, "train"), "accelerator"
-            )
+            train = validation.required_mapping(config, "train")
             rollout = validation.required_mapping(config, "rollout")
             vllm = validation.optional_mapping(rollout, "vllm")
             if (
@@ -171,7 +169,7 @@ def _install_validation():
                     raise ValueError(f"rollout.vllm.{name} must be a boolean")
             if vllm.get("enable_eplb", False):
                 raise ValueError("DeepSeek-V4(.1) does not support enable_eplb")
-            _validate_moe_parallelism(accelerator, model)
+            _validate_moe_parallelism(train, model)
             return None
         return original_model_scope(config, model)
 

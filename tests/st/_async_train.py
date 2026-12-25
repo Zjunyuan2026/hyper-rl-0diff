@@ -241,7 +241,7 @@ def run(output: str) -> None:
                     "vllm": {"deployment": "disjoint"}},
         "agentic": {"max_turns": 1, "interaction_mode": "single_turn"},
         "train": {"max_steps": 3, "micro_batch_size": 1, "response_mini_batch_size": 2,
-                  "accelerator": {"dp_shard": dist.get_world_size()}, "checkpoint": {
+                  "world_size": dist.get_world_size(), "accelerator": {}, "checkpoint": {
                       "load_path": None, "output_dir": output, "save_final": True}},
         "async_training": asdict(AsyncTrainingConfig(
             groups_per_dp_rank=1, max_inflight_groups=4, max_buffer_groups=8,

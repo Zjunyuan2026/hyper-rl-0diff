@@ -21,6 +21,7 @@ __all__ = [
     "NATIVE_QWEN3_MOE_ARCHITECTURE",
     "NATIVE_QWEN3_5_ARCHITECTURE",
     "NATIVE_DEEPSEEK_V41_ARCHITECTURE",
+    "UNIFIED_DEEPSEEK_V41_ARCHITECTURE",
     "UNIFIED_QWEN3_ARCHITECTURE",
     "UNIFIED_QWEN3_MOE_ARCHITECTURE",
     "UNIFIED_MODEL_ARCHITECTURES",
@@ -44,6 +45,8 @@ import torch
 from transformers import AutoTokenizer
 
 from hyper_parallel import HSDPModule
+from hyper_rl.unified_execution.models import get_model_family, model_families
+from hyper_rl.unified_execution.models.deepseek_v41.engram import is_engram_table
 from hyper_rl.workers.adapters import deepseek_v41
 from hyper_rl.workers.adapters.moe_rotary import rebuild_qwen3_moe_rotary_state
 
@@ -51,9 +54,10 @@ _TRANSFORMERS_BUILTIN_ATTENTION = "transformers_builtin"
 
 # Existing recipes and vLLM registrations depend on these public identifiers.
 NATIVE_MODEL_IMPLEMENTATION = "native"
-UNIFIED_QWEN3_ARCHITECTURE = "HyperParallelQwen3ForCausalLM"
-UNIFIED_QWEN3_MOE_ARCHITECTURE = "HyperParallelQwen3MoeForCausalLM"
-UNIFIED_MODEL_ARCHITECTURES = frozenset((UNIFIED_QWEN3_ARCHITECTURE, UNIFIED_QWEN3_MOE_ARCHITECTURE))
+UNIFIED_QWEN3_ARCHITECTURE = get_model_family("qwen3").vllm_architecture
+UNIFIED_QWEN3_MOE_ARCHITECTURE = get_model_family("qwen3_moe").vllm_architecture
+UNIFIED_DEEPSEEK_V41_ARCHITECTURE = get_model_family("deepseek_v41").vllm_architecture
+UNIFIED_MODEL_ARCHITECTURES = frozenset(family.vllm_architecture for family in model_families())
 SUPPORTED_MODEL_IMPLEMENTATIONS = (
     NATIVE_MODEL_IMPLEMENTATION,
     "unified",
@@ -77,6 +81,7 @@ class ModelRegistration:
     model_type: str
     text_model_type: str
     tie_word_embeddings: bool
+    training_backend: str | None = None
 
     @property
     def family(self) -> str:
@@ -118,6 +123,8 @@ class VLLMModelRegistration:
 
     def actor_weight_name(self, name: str) -> Optional[str]:
         """Map one canonical Actor parameter name into the rollout namespace."""
+        if self.architecture == UNIFIED_DEEPSEEK_V41_ARCHITECTURE:
+            return None if is_engram_table(name) else name
         if name == "lm_head.weight" and self.model.tie_word_embeddings:
             return None
         if self.family == "qwen3_5":
@@ -162,7 +169,7 @@ class VLLMModelRegistration:
                         .replace(".w1.weight", ".gate_proj.weight")
                         .replace(".w3.weight", ".up_proj.weight")
                         .replace(".w2.weight", ".down_proj.weight"))
-            if name.endswith(".engram.embed.weight"):
+            if is_engram_table(name):
                 # The rollout loads the Engram table from its own indexed
                 # checkpoint regardless of what this publication transfers;
                 # the table is a frozen cache, not an RL-trained parameter.
@@ -188,18 +195,16 @@ def architecture_for_implementation(
     """Return the available architecture for one rollout implementation."""
     normalized = normalize_model_implementation(implementation)
     architectures = {
-        "qwen3": {
-            NATIVE_MODEL_IMPLEMENTATION: NATIVE_QWEN3_ARCHITECTURE,
-            "unified": UNIFIED_QWEN3_ARCHITECTURE,
-        },
+        "qwen3": NATIVE_QWEN3_ARCHITECTURE,
+        "qwen3_moe": NATIVE_QWEN3_MOE_ARCHITECTURE,
+        "qwen3_5": NATIVE_QWEN3_5_ARCHITECTURE,
+        "deepseek_v41": NATIVE_DEEPSEEK_V41_ARCHITECTURE,
+        "deepseek_v4": NATIVE_DEEPSEEK_V4_ARCHITECTURE,
     }
-    architectures["qwen3_moe"] = {NATIVE_MODEL_IMPLEMENTATION: NATIVE_QWEN3_MOE_ARCHITECTURE,
-                                  "unified": UNIFIED_QWEN3_MOE_ARCHITECTURE}
-    architectures["qwen3_5"] = {NATIVE_MODEL_IMPLEMENTATION: NATIVE_QWEN3_5_ARCHITECTURE}
-    architectures["deepseek_v41"] = {NATIVE_MODEL_IMPLEMENTATION: NATIVE_DEEPSEEK_V41_ARCHITECTURE}
-    architectures["deepseek_v4"] = {NATIVE_MODEL_IMPLEMENTATION: NATIVE_DEEPSEEK_V4_ARCHITECTURE}
+    if normalized == "unified":
+        return get_model_family(model_family).vllm_architecture
     try:
-        return architectures[model_family][normalized]
+        return architectures[model_family]
     except KeyError as error:
         raise ValueError(f"Unsupported vLLM model family: {model_family!r}") from error
 
@@ -364,6 +369,7 @@ def resolve_model(model: Mapping[str, Any]) -> ModelRegistration:
         model_type=str(hf_config.get("model_type", "")),
         text_model_type=str(text_config.get("model_type", hf_config.get("model_type", ""))),
         tie_word_embeddings=bool(text_config.get("tie_word_embeddings", False)),
+        training_backend=model.get("training_backend"),
     )
     # Validate checkpoint identity and loader options before runtime construction.
     _ = registration.family

@@ -63,9 +63,9 @@ def _validated_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
         (("train", "token_log_probs_chunk_size"), 513, "token_log_probs_chunk_size"),
         (("train", "old_log_prob_source"), "invalid", "old_log_prob_source"),
         (("train", "gradient_sync_each_micro_batch"), "true", "must be a boolean"),
-        (("train", "accelerator", "reference_cpu_offload"), "false", "must be a boolean"),
-        (("train", "accelerator", "offload_during_rollout"), "false", "must be a boolean"),
-        (("train", "accelerator", "comm_fusion_zero_copy"), "false", "must be a boolean or null"),
+        (("train", "reference_cpu_offload"), "false", "must be a boolean"),
+        (("train", "offload_during_rollout"), "false", "must be a boolean"),
+        (("train", "fsdp_config", "comm_fusion_zero_copy"), "false", "must be a boolean or null"),
         (("train", "optimizer", "no_decay_params"), "norm", "no_decay_params"),
         (("evaluation", "at_end"), "true", "at_end must be a boolean"),
         (("evaluation", "before_train"), "true", "before_train must be a boolean"),
@@ -89,9 +89,9 @@ def _validated_recipe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
         (("rollout", "vllm", "seed"), -1, "seed must be a non-negative integer"),
         (("rollout", "vllm", "disable_log_stats"), "true", "disable_log_stats must be a boolean"),
         (("rollout", "vllm", "task_queue_enable"), 3, "task_queue_enable must be 1 or 2"),
-        (("train", "accelerator", "cp"), 2, "invalid topology"),
-        (("train", "accelerator", "pp"), 2, "invalid topology"),
-        (("train", "accelerator", "tp"), 8, "invalid topology"),
+        (("train", "accelerator", "cp_size"), 2, "invalid topology"),
+        (("train", "accelerator", "pp_size"), 2, "invalid topology"),
+        (("train", "accelerator", "tp_size"), 8, "invalid topology"),
         (("rollout", "vllm", "visible_devices"), "0", "disjoint from the trainer"),
         (("rollout", "vllm", "host"), "0.0.0.0", "loopback"),
         (("rollout", "vllm", "port"), True, "explicit integer"),
@@ -122,7 +122,7 @@ def test_fp32_main_parameter_policy_reaches_runtime_and_rejects_low_precision_re
     validated_recipe["train"]["optimizer"]["fp32_main_params"] = True
     validate_config(validated_recipe, build_algorithm(validated_recipe["algorithm"]))
     assert build_runtime_config(validated_recipe).optimizer.fp32_main_params
-    validated_recipe["train"]["mixed_precision"]["reduce_dtype"] = "bfloat16"
+    validated_recipe["train"]["fsdp_config"]["mix_precision"]["reduce_dtype"] = "bfloat16"
     with pytest.raises(ValueError, match="float32 gradient reduction"):
         validate_config(validated_recipe, build_algorithm(validated_recipe["algorithm"]))
 
@@ -349,8 +349,8 @@ def test_removed_model_families_fail_before_runtime_construction(
 def test_dense_runtime_rejects_expert_parallelism(tmp_path: Path, ep: object) -> None:
     """Runtime construction rejects stale EP settings even without full validation."""
     config = _complete_config(tmp_path)
-    config["train"]["accelerator"]["ep"] = ep
-    with pytest.raises(ValueError, match="train.accelerator.ep=1"):
+    config["train"]["accelerator"]["ep_size"] = ep
+    with pytest.raises(ValueError, match="train.accelerator.ep_size=1"):
         build_runtime_config(config)
 
 
@@ -382,7 +382,8 @@ def fixture_validation_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     """Provide a valid recipe with mocked accelerator and environment registration."""
     config = _complete_config(tmp_path)
     config["rollout"]["vllm"]["max_num_seqs"] = 2
-    config["train"]["accelerator"]["dp_shard"] = 2
+    config["train"]["world_size"] = 2
+    config["train"]["fsdp_config"]["dp_shard_size"] = 2
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0,1,2,3")
     monkeypatch.setattr(
         torch.accelerator,
@@ -391,6 +392,20 @@ def fixture_validation_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     )
     monkeypatch.setitem(config_module.ENVIRONMENTS._items, "ut-config-environment", lambda _context: object())
     return config
+
+
+@pytest.mark.parametrize("shard", [1, 2, 4, 8])
+def test_automatic_rollout_limits_use_compute_dp(tmp_path, shard):
+    """Storage sharding cannot change how many child requests a DP round produces."""
+    config = _complete_config(tmp_path)
+    train = config["train"]
+    train.update(world_size=8, prompt_batch_size=1)
+    train["accelerator"]["cp_size"] = 4
+    train["fsdp_config"]["dp_shard_size"] = shard
+    config["rollout"].update(num_return_sequences=2)
+    config["rollout"]["vllm"].update(data_parallel_size=1, kv_cache_memory_bytes=2**35)
+    resolved = resolve_vllm_automatic_limits(config)
+    assert resolved["rollout"]["vllm"]["max_num_seqs"] == 4
 
 
 @pytest.mark.parametrize("deployment", ["colocated", "disjoint"])
@@ -403,8 +418,10 @@ def test_supported_parallel_and_weight_sync_combinations(
     """Both deployments retain supported trainer/rollout TP and weight-sync combinations."""
     config = validation_config
     accelerator = config["train"]["accelerator"]
-    accelerator.update(tp=trainer_tp, cpu_offload=True)
+    accelerator["tp_size"] = trainer_tp
+    config["train"]["fsdp_config"]["enable_offload"] = True
     world_size = 2 * trainer_tp
+    config["train"]["world_size"] = world_size
     vllm = config["rollout"]["vllm"]
     vllm.update(deployment=deployment, data_parallel_size=world_size // rollout_tp,
                 tensor_parallel_size=rollout_tp)
@@ -427,7 +444,7 @@ def test_rollout_parallel_sizes_still_require_positive_integers(
         validate_config(validation_config, build_algorithm(validation_config["algorithm"]))
 
 
-@pytest.mark.parametrize("field,value", [("tp", 3), ("cp", 2), ("pp", 2), ("dp_replicate", 2)])
+@pytest.mark.parametrize("field,value", [("tp_size", 3), ("cp_size", 2), ("pp_size", 2), ("dp_replicate", 2)])
 @pytest.mark.parametrize("engine", ["vllm", "custom"])
 def test_training_topology_is_checked_for_all_engines(
     validation_config: dict, monkeypatch: pytest.MonkeyPatch, field: str, value: int, engine: str,
@@ -436,14 +453,14 @@ def test_training_topology_is_checked_for_all_engines(
     validation_config["train"]["accelerator"][field] = value
     validation_config["rollout"]["engine"] = engine
     monkeypatch.setattr(config_module, "ROLLOUT_ENGINES", SimpleNamespace(names=(engine,)))
-    with pytest.raises(ValueError, match="invalid topology"):
+    with pytest.raises(ValueError, match="invalid topology|Unsupported train.accelerator"):
         validate_config(validation_config, build_algorithm(validation_config["algorithm"]))
 
 
 @pytest.mark.parametrize("rollout_tp", [3, 4])
 def test_colocated_device_product_rejects_invalid_tp(validation_config: dict, rollout_tp: int) -> None:
     """The device-product check also rejects nondivisible or oversized rollout TP."""
-    validation_config["train"]["accelerator"]["cpu_offload"] = True
+    validation_config["train"]["fsdp_config"]["enable_offload"] = True
     vllm = validation_config["rollout"]["vllm"]
     vllm.update(deployment="colocated", tensor_parallel_size=rollout_tp)
     vllm.pop("visible_devices")
@@ -480,17 +497,16 @@ def _training_config(tmp_path):
         "comm_backend": "hccl",
         "init_device": "meta",
         "learning_gate": {"enabled": False},
-        "accelerator": {
-            "dp_replicate": 1,
-            "dp_shard": 1,
-            "tp": 1,
-            "cp": 1,
-            "pp": 1,
-            "cpu_offload": False,
+        "world_size": 1,
+        "accelerator": {"tp_size": 1, "cp_size": 1, "pp_size": 1},
+        "fsdp_config": {
+            "dp_shard_size": 1,
+            "enable_offload": False,
             "reshard_after_forward": True,
             "comm_fusion": True,
-            "activation_checkpoint": {"mode": "selective", "selective": {"recompute": {"mlp": [0, 1]}}},
+            "mix_precision": {"param_dtype": "bf16", "reduce_dtype": "fp32", "output_dtype": None},
         },
+        "activation_checkpoint": {"mode": "selective", "selective": {"recompute": {"mlp": [0, 1]}}},
         "optimizer": {
             "lr": 1.0e-6,
             "weight_decay": 0.01,
@@ -502,12 +518,7 @@ def _training_config(tmp_path):
             "lr_warmup_ratio": 0.1,
             "lr_min": 0.0,
         },
-        "mixed_precision": {
-            "enabled": True,
-            "param_dtype": "bf16",
-            "reduce_dtype": "fp32",
-            "output_dtype": None,
-        },
+        "mixed_precision": {"enabled": True},
         "checkpoint": {
             "output_dir": str(tmp_path / "checkpoints"),
             "save_steps": 0,
@@ -520,8 +531,9 @@ def _training_config(tmp_path):
 @pytest.mark.parametrize("actor_offload,reference_offload", [(True, False), (False, True), (False, False)])
 def test_role_offload_reuses_shared_fsdp_config(validated_recipe, actor_offload, reference_offload):
     """Reference overrides must not mutate Actor residency or the caller configuration."""
-    accelerator = validated_recipe["train"]["accelerator"]
-    accelerator.update(cpu_offload=actor_offload, reference_cpu_offload=reference_offload, comm_fusion_zero_copy=True)
+    fsdp = validated_recipe["train"]["fsdp_config"]
+    fsdp.update(enable_offload=actor_offload, comm_fusion_zero_copy=True)
+    validated_recipe["train"]["reference_cpu_offload"] = reference_offload
     validated_recipe["train"]["max_tokens_per_micro_batch"] = 3000
     validate_config(validated_recipe, build_algorithm(validated_recipe["algorithm"]))
     actor = build_runtime_config(validated_recipe)
@@ -529,7 +541,7 @@ def test_role_offload_reuses_shared_fsdp_config(validated_recipe, actor_offload,
     assert actor.fsdp_config.enable_offload is actor_offload
     assert actor.fsdp_config.comm_fusion_zero_copy is True
     assert reference.fsdp_config.enable_offload is reference_offload
-    assert accelerator["cpu_offload"] is actor_offload
+    assert fsdp["enable_offload"] is actor_offload
     if actor_offload or reference_offload:
         assert "cpu:gloo" in actor.training.backend
     with pytest.raises(ValueError, match="both Critic and Reference"):
@@ -539,7 +551,7 @@ def test_role_offload_reuses_shared_fsdp_config(validated_recipe, actor_offload,
 def test_dynamic_actor_rejects_unvalidated_tensor_parallel_scope(validated_recipe: dict) -> None:
     """The first dynamic Actor integration has an explicit dense TP1 boundary."""
     validated_recipe["train"]["max_tokens_per_micro_batch"] = 3000
-    validated_recipe["train"]["accelerator"]["tp"] = 2
+    validated_recipe["train"]["accelerator"]["tp_size"] = 2
     with pytest.raises(ValueError, match="Dynamic Actor batching requires"):
         validate_config(validated_recipe, build_algorithm(validated_recipe["algorithm"]))
 
@@ -548,16 +560,17 @@ def test_dynamic_actor_rejects_unvalidated_tensor_parallel_scope(validated_recip
 def test_dense_phase_offload_with_independent_reference(validation_config, tmp_path, tp):
     """The training shards can stay on device for updates at either TP width."""
     accelerator = validation_config["train"]["accelerator"]
-    accelerator["tp"] = tp
-    accelerator.pop("cpu_offload", None)
+    accelerator["tp_size"] = tp
+    validation_config["train"]["world_size"] = 2 * tp
+    validation_config["train"]["fsdp_config"].pop("enable_offload", None)
     rollout = validation_config["rollout"]["vllm"]
     rollout.update(deployment="colocated", tensor_parallel_size=tp, data_parallel_size=2)
     rollout.pop("visible_devices", None)
     path = tmp_path / "recipe.yaml"
     path.write_text(json.dumps(validation_config), encoding="utf-8")
-    config = load_config(str(path), ["--train.accelerator.cpu_offload=false",
-                                     "--train.accelerator.reference_cpu_offload=true",
-                                     "--train.accelerator.offload_during_rollout=true"])
+    config = load_config(str(path), ["--train.fsdp_config.enable_offload=false",
+                                     "--train.reference_cpu_offload=true",
+                                     "--train.offload_during_rollout=true"])
     validate_config(config, build_algorithm(config["algorithm"]))
     assert not build_runtime_config(config).fsdp_config.enable_offload
     assert build_runtime_config(config, reference=True).fsdp_config.enable_offload
@@ -567,16 +580,18 @@ def test_dense_phase_offload_with_independent_reference(validation_config, tmp_p
 def test_rollout_offload_keeps_training_offload_independent(validation_config, training_offload):
     """Stage residency does not rewrite the selected training CPU policy."""
     accelerator = validation_config["train"]["accelerator"]
-    accelerator.update(offload_during_rollout=True, cpu_offload=training_offload, tp=1)
+    accelerator["tp_size"] = 1
+    validation_config["train"]["offload_during_rollout"] = True
+    validation_config["train"]["fsdp_config"]["enable_offload"] = training_offload
     validation_config["rollout"]["vllm"].update(deployment="colocated", tensor_parallel_size=1, data_parallel_size=2)
     validation_config["rollout"]["vllm"].pop("visible_devices", None)
     validate_config(validation_config, build_algorithm(validation_config["algorithm"]))
-    assert accelerator["cpu_offload"] is training_offload
+    assert validation_config["train"]["fsdp_config"]["enable_offload"] is training_offload
 
 
 def test_rollout_offload_rejects_disjoint_inference(validated_recipe):
     """Stage offload runs at the shared training and rollout device boundary."""
-    validated_recipe["train"]["accelerator"]["offload_during_rollout"] = True
+    validated_recipe["train"]["offload_during_rollout"] = True
     validated_recipe["rollout"]["vllm"]["deployment"] = "disjoint"
     with pytest.raises(ValueError, match="offload_during_rollout requires"):
         validate_config(validated_recipe, build_algorithm(validated_recipe["algorithm"]))
@@ -591,7 +606,7 @@ def test_selected_token_probabilities_validate_supported_scope(validated_recipe:
         config_module._validate_token_log_probs(
             config, config_module.build_model_registration(config), SimpleNamespace(name="ppo"),
         )
-    config["train"]["accelerator"]["tp"] = 2
+    config["train"]["accelerator"]["tp_size"] = 2
     with pytest.raises(ValueError, match="selected_chunked requires"):
         config_module._validate_token_log_probs(config, config_module.build_model_registration(config),
                                               build_algorithm(config["algorithm"]))

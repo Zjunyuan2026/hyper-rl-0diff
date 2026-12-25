@@ -429,10 +429,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ssh_directory = (Path(pwd.getpwuid(os.getuid()).pw_dir) / ".ssh"
                      if args.docker_host.startswith("ssh://") else None)
     if args.mode == "train":
-        accelerator = config["train"]["accelerator"]
-        expected = 1
-        for dimension in ("dp_replicate", "dp_shard", "tp", "cp", "pp"):
-            expected *= int(accelerator.get(dimension, 1))
+        expected = int(config["train"]["world_size"])
     else:
         engine = config["rollout"]["vllm"]
         expected = int(engine["tensor_parallel_size"]) * int(engine.get("data_parallel_size", 1))

@@ -2,7 +2,7 @@
 
 适用于 **HyperParallel（HP）已经可以正确训练、需要接入 vLLM rollout** 的模型。交付时应能回答三个问题：哪组执行路径对同一 token 给出逐位相同的概率，哪些训练适配经过非零梯度验证，完整模型在目标机器上能承受怎样的请求负载。支持范围按模型版本、精度、设备、软件版本和拓扑组合记录。
 
-本文用于决定新模型怎样接入、何时可以上线。Qwen3 的现有能力、实现细节和复现命令分别见[Qwen3 统一执行实现](unified_execution_guide.md)和[一致性示例](../examples/consistency/README.md)。
+本文用于决定新模型怎样接入、何时可以上线。现有三类模型的[统一入口](../hyper_rl/unified_execution/README.md)和[设计取舍](../hyper_rl/unified_execution/docs/architecture.md)可作为接入样例。Qwen3 的现有能力、实现细节和复现命令分别见[Qwen3 统一执行实现](unified_execution_guide.md)和[一致性示例](../examples/consistency/README.md)。
 
 ## 已验证组件的复用
 
@@ -32,7 +32,7 @@
 
 ### 用下一个模型检验适配边界
 
-模型族负责三件事：识别层与逻辑参数，解释特殊组件的状态，定义逻辑权重到原生组件的映射。共享代码负责按同一组 token 运行对照、核对策略版本并定位首个差异。Qwen3 的注意力转换和逻辑专家权重约定由[模型声明](../hyper_rl/unified_execution/models/qwen3/registration.py)指定，DS4.1 使用自己的全量 HP 快照加载流程。两者共用[专家分片和路由接口](../hyper_rl/unified_execution/ops/moe/routing.py)。[模型族注册](../hyper_rl/unified_execution/models/registry.py) · [结构校验](../hyper_rl/unified_execution/models/structure.py) · [权重 loader](../hyper_rl/unified_execution/vllm/weight_loader.py)
+模型族负责三件事：识别层与逻辑参数，解释特殊组件的状态，定义逻辑权重到原生组件的映射。共享代码负责按同一组 token 运行对照、核对策略版本并定位首个差异。Qwen3 的注意力转换和逻辑专家权重约定由[模型声明](../hyper_rl/unified_execution/models/qwen3/registration.py)指定，DS4.1 初始加载保留 HP 原名，在线只按桶发布可变参数。两者共用[专家分片和路由接口](../hyper_rl/unified_execution/ops/moe/routing.py)。[模型族注册](../hyper_rl/unified_execution/models/registry.py) · [结构校验](../hyper_rl/unified_execution/models/structure.py) · [权重 loader](../hyper_rl/unified_execution/vllm/weight_loader.py)
 
 例如接入带 GDN 的混合模型，模型适配提供卷积状态、递归状态和 chunk 边界的读写方式，沿用同一套执行与比较流程。验收记录同时列出改动涉及的共享文件及原因、直接复用的测试，以及从发现概率偏差到定位首个分叉所用的时间。这些记录用于判断哪部分值得通用化。
 

@@ -32,6 +32,8 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RotaryEmbedding
 
 from hyper_parallel.components.modules.moe.grouped_experts.ep.ep_grouped_experts import EPGroupedExperts
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import GroupedExpertsConfig
+from hyper_parallel.components.ops import ops, rms_norm, rope
+from hyper_parallel.components.ops.registry import builtin_registry
 from hyper_parallel.components.parallelism_invariant.row_parallel_linear import PikPlan, pik_linear_inference
 from hyper_parallel.distributed.mesh import MeshContext
 from hyper_parallel.distributed.module_binding import bind_parallel_modules
@@ -45,7 +47,7 @@ from hyper_rl.unified_execution.vllm.model_builder import build_inference_model,
 from hyper_rl.unified_execution.models.structure import capture_training_structure, training_sequence_multiple
 from hyper_rl.unified_execution.vllm.attention.paged_attention import paged_attention_forward
 from hyper_rl.unified_execution.vllm.attention.grouped_query_attention import project_qkv_with_fused_rope
-from hyper_rl.unified_execution.models.qwen3.rollout import Qwen3RolloutModel
+from hyper_rl.unified_execution.models.qwen3.rollout import Qwen3RolloutModel, resolve_graph_ops
 from hyper_rl.unified_execution.vllm.parallel_context import InferenceParallelContext, build_parallel_context
 from hyper_rl.weight_sync.vllm_worker import _rollout_worker_topology
 from hyper_rl.workers.actor import Actor
@@ -222,9 +224,30 @@ class TestPikModel(unittest.TestCase):
         """Load the explicit shared recipe independently for each case."""
         self.config = consistency_recipe("qwen3_4b_rl.yaml")
 
+    def test_graph_uses_preselected_hp_backends(self) -> None:
+        """Tracing the decoder cannot lazily import a backend, even on the first forward."""
+        self.addCleanup(ops.set_backends, ops.get_backends())
+        policy = {"rms_norm": "native", "rope": "native"}
+        ops.set_backends(policy)
+        device = torch.device("cpu")
+        resolve_graph_ops(device, local_experts=False)
+        self.assertEqual(ops.get_backends(), policy)
+        states = torch.ones(1, 1, 1, 8, device=device)
+
+        def decoder(x, weight):
+            norm = rms_norm(x, weight)
+            rotated = rope(norm, torch.ones_like(norm), torch.zeros_like(norm))
+            return rms_norm(rotated, weight)
+
+        weight = torch.ones(8)
+        with patch.object(builtin_registry, "resolve", side_effect=AssertionError("late backend resolution")):
+            compiled = torch.compile(decoder, backend="eager", fullgraph=True)
+            actual = compiled(states, weight)
+            torch.testing.assert_close(actual, decoder(states, weight), rtol=0, atol=0)
+
     def test_worker_binds_projections_after_hp_build(self) -> None:
         """Exercise the real replacement-request path, stubbing only device-specific initialization."""
-        self.config["train"]["accelerator"].update(tp=1, sequence_parallel=False)
+        self.config["train"]["accelerator"].update(tp_size=1, sequence_parallel=False)
         self.config["rollout"]["vllm"].update(tensor_parallel_size=1, data_parallel_size=1)
         payload = resolve_unified_execution_config(self.config)["rollout"]["vllm"]["unified_execution"]
         hf = Qwen3Config(vocab_size=32, hidden_size=256, intermediate_size=512, num_hidden_layers=1,
@@ -295,7 +318,7 @@ class TestPikModel(unittest.TestCase):
         """Use the larger TP degree even when the other role runs with TP1."""
         for train_tp, rollout_tp in ((1, 4), (4, 2)):
             with self.subTest(train_tp=train_tp, rollout_tp=rollout_tp):
-                self.config["train"]["accelerator"].update(tp=train_tp, sequence_parallel=False)
+                self.config["train"]["accelerator"].update(tp_size=train_tp, sequence_parallel=False)
                 self.config["rollout"]["vllm"].update(tensor_parallel_size=rollout_tp, sequence_parallel=False)
                 resolved = resolve_unified_execution_config(self.config)
                 payload = resolved["rollout"]["vllm"]["unified_execution"]

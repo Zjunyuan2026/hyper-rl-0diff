@@ -32,11 +32,12 @@ from hyper_rl.rollout.topology import model_parallel_size
 from hyper_rl.weight_sync.config import resolve_weight_sync_config
 from hyper_rl.unified_execution.contract import validate_unified_config
 from hyper_rl.unified_execution.execution_plan import pik_row_options
-from hyper_rl.config.deepseek_v41 import validate_deepseek_v41_parallel
+from hyper_rl.config.deepseek_v41 import V41_TRAINING_BACKEND, validate_deepseek_v41_parallel, validate_training_backend
+from hyper_rl.config.parallel import training_layout
 from hyper_rl.config.schema import (
     AsyncTrainingConfig, ColocateAsyncConfig, _EXPECTED_TOP_LEVEL, _HCCL_MAX_PORT, _HCCL_MIN_PORT,
     _async_integer, _normalize_dtype_name, _optimizer_fp32_main_params, _positive_integer,
-    _require_async, _trainer_topology, _trainer_world_size, build_model_registration,
+    _require_async, build_model_registration,
     optional_mapping, required_mapping, router_replay_mode, uses_colocated_vllm,
 )
 
@@ -199,19 +200,15 @@ def _validate_vllm_basics(vllm: Mapping[str, Any]) -> tuple[str, int, int]:
 
 def _validate_colocated_vllm(
     vllm: Mapping[str, Any],
-    accelerator: Mapping[str, Any],
+    fsdp: Mapping[str, Any],
     trainer_world_size: int,
     rollout_dp: int,
     rollout_tp: int,
 ) -> None:
     """Validate colocated rollout topology and residency requirements."""
-    if trainer_world_size <= 1:
+    if not bool(fsdp.get("reshard_after_forward", True)):
         raise ValueError(
-            "Colocated rollout requires a multi-rank Trainer topology"
-        )
-    if not bool(accelerator.get("reshard_after_forward", True)):
-        raise ValueError(
-            "Colocated rollout requires train.accelerator.reshard_after_forward=true"
+            "Colocated rollout requires train.fsdp_config.reshard_after_forward=true"
         )
     if "visible_devices" in vllm:
         raise ValueError(
@@ -340,21 +337,26 @@ def _validate_dense_parallelism(
 
 def _validate_trainer_ep(accelerator: Mapping[str, Any]) -> None:
     """Accept only inactive expert-parallel dimensions for dense Qwen3."""
-    for name in ("ep", "edp_shard"):
-        size = accelerator.get(name, 1)
-        if not isinstance(size, int) or isinstance(size, bool) or size != 1:
-            raise ValueError(f"Qwen3 dense requires train.accelerator.{name}=1")
+    size = accelerator.get("ep_size", 1)
+    if type(size) is not int or size != 1:
+        raise ValueError("Qwen3 dense requires train.accelerator.ep_size=1")
 
 
 def _validate_model_scope(config: Mapping[str, Any], model: ModelRegistration) -> None:
     """Validate checkpoint-specific RL boundaries before constructing roles."""
+    validate_training_backend(config, model.family)
     _validate_router_replay(config, model)
-    accelerator = required_mapping(required_mapping(config, "train"), "accelerator")
-    if "consistency" not in config and accelerator.get("cp", 1) != 1 and model.family != "deepseek_v41":
+    train = required_mapping(config, "train")
+    accelerator = required_mapping(train, "accelerator")
+    if model.family != "deepseek_v41" and accelerator.get("vp_size", 1) != 1:
+        raise ValueError("Engram VP requires DeepSeek-V4.1")
+    if "consistency" not in config and accelerator.get("cp_size", 1) != 1 and model.family != "deepseek_v41":
         raise ValueError("Native training CP requires a DeepSeek-V4.1 checkpoint")
-    tp = int(accelerator.get("tp", 1))
+    tp = int(accelerator.get("tp_size", 1))
     if model.family == "deepseek_v41":
         validate_deepseek_v41_parallel(config, model.weights_path)
+        if "consistency" in config:
+            return
     elif tp not in (1, 2, 4):
         raise ValueError(f"invalid topology for {model.family}: tp={tp}, expected TP1/TP2/TP4")
     if model.family == "qwen3":
@@ -376,7 +378,7 @@ def _validate_model_scope(config: Mapping[str, Any], model: ModelRegistration) -
     if vllm.get("enable_eplb", False):
         raise ValueError("Qwen3-MoE does not support enable_eplb")
     if model.family != "deepseek_v41":
-        _validate_moe_parallelism(accelerator, model)
+        _validate_moe_parallelism(train, model)
 
 
 def _validate_router_replay(config: Mapping[str, Any], model: ModelRegistration) -> None:
@@ -413,7 +415,7 @@ def _validate_qwen3_5_scope(config: Mapping[str, Any], accelerator: Mapping[str,
         raise ValueError("Qwen3.5/Qwen3.8 requires colocated native vLLM rollout")
     if required_mapping(config, "algorithm").get("name") != "grpo":
         raise ValueError("Qwen3.5/Qwen3.8 currently supports GRPO only")
-    for name in ("tp", "cp", "pp", "dp_replicate", "ep", "edp_shard"):
+    for name in ("tp_size", "cp_size", "pp_size", "ep_size", "vp_size"):
         size = accelerator.get(name, 1)
         if not isinstance(size, int) or isinstance(size, bool) or size != 1:
             raise ValueError(f"Qwen3.5/Qwen3.8 requires train.accelerator.{name}=1")
@@ -447,17 +449,9 @@ def _validate_qwen3_5_graphs(vllm: Mapping[str, Any]) -> None:
         raise ValueError("Qwen3.5/Qwen3.8 decode capture sizes must cover 1 through max_num_seqs explicitly")
 
 
-def _validate_moe_parallelism(accelerator: Mapping[str, Any], model: ModelRegistration) -> None:
-    """Check expert meshes against the training world and checkpoint experts."""
-    sizes = {name: accelerator.get(name, 1) for name in ("ep", "edp_shard")}
-    for name, size in sizes.items():
-        if isinstance(size, bool) or not isinstance(size, int) or size < 1:
-            raise ValueError(f"train.accelerator.{name} must be a positive integer")
-    if sizes["ep"] == 1 and sizes["edp_shard"] != 1:
-        raise ValueError("train.accelerator.edp_shard requires ep>1")
-    world_size = _trainer_world_size(accelerator)
-    if world_size % (sizes["ep"] * sizes["edp_shard"]):
-        raise ValueError("train.accelerator.ep * edp_shard must divide training world_size")
+def _validate_moe_parallelism(train: Mapping[str, Any], model: ModelRegistration) -> None:
+    """Check expert ownership against HP's validated training mesh."""
+    ep_size = training_layout(train).spec.ep_size
     with (Path(model.weights_path) / "config.json").open(encoding="utf-8") as config_file:
         config = json.load(config_file)
         if model.family in ("deepseek_v41", "deepseek_v4"):
@@ -469,13 +463,13 @@ def _validate_moe_parallelism(accelerator: Mapping[str, Any], model: ModelRegist
             )
         else:
             num_experts = _positive_integer(config, "num_experts", "model config")
-    if num_experts % sizes["ep"]:
-        raise ValueError("train.accelerator.ep must divide num_experts")
+    if num_experts % ep_size:
+        raise ValueError("train.accelerator.ep_size must divide num_experts")
 
 
 def _validate_vllm(
     rollout: Mapping[str, Any],
-    accelerator: Mapping[str, Any],
+    train: Mapping[str, Any],
     model_registration: ModelRegistration,
 ) -> None:
     """Validate the configured vLLM-Ascend deployment."""
@@ -483,9 +477,13 @@ def _validate_vllm(
         raise ValueError("The vLLM-Ascend rollout backend requires the Torch NPU backend")
     vllm = optional_mapping(rollout, "vllm")
     deployment, rollout_dp, rollout_tp = _validate_vllm_basics(vllm)
-    trainer_world_size = _trainer_world_size(accelerator)
+    trainer_world_size = training_layout(train).world_size
     if deployment == "colocated":
-        _validate_colocated_vllm(vllm, accelerator, trainer_world_size, rollout_dp, rollout_tp)
+        single_actor = (model_registration.family == "deepseek_v41"
+                        and model_registration.training_backend == V41_TRAINING_BACKEND)
+        if trainer_world_size <= 1 and not single_actor:
+            raise ValueError("Colocated rollout requires a multi-rank Trainer topology")
+        _validate_colocated_vllm(vllm, optional_mapping(train, "fsdp_config"), trainer_world_size, rollout_dp, rollout_tp)
     else:
         _validate_disjoint_vllm(vllm, trainer_world_size, rollout_dp)
     _validate_vllm_limits(vllm)
@@ -494,7 +492,7 @@ def _validate_vllm(
         vllm.get("model_implementation", "native"),
     )
     if model_registration.family == "qwen3":
-        _validate_dense_parallelism(vllm, accelerator)
+        _validate_dense_parallelism(vllm, required_mapping(train, "accelerator"))
     resolve_weight_sync_config(
         optional_mapping(vllm, "weight_sync"),
         deployment=deployment,
@@ -680,7 +678,7 @@ def _validate_external_agentic_rollout(
 def validate_rollout_and_agentic(
     rollout: Mapping[str, Any],
     agentic: Mapping[str, Any],
-    accelerator: Mapping[str, Any],
+    train: Mapping[str, Any],
     model_registration: ModelRegistration,
 ) -> None:
     """Validate rollout deployment and environment settings."""
@@ -690,7 +688,7 @@ def validate_rollout_and_agentic(
             f"Unknown rollout.engine '{engine_name}'; available={ROLLOUT_ENGINES.names}"
     )
     if engine_name == "vllm":
-        _validate_vllm(rollout, accelerator, model_registration)
+        _validate_vllm(rollout, train, model_registration)
     seed = rollout.get("seed")
     if seed is not None and int(seed) < 0:
         raise ValueError("rollout.seed must be non-negative or null")
@@ -800,23 +798,25 @@ def _validate_log_prob_source(config: Mapping[str, Any], train: Mapping[str, Any
 def _validate_training_residency(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
     """Validate training residency and gradient synchronization switches."""
     train = required_mapping(config, "train")
-    accelerator = required_mapping(train, "accelerator")
-    for name in ("cpu_offload", "reference_cpu_offload", "offload_during_rollout"):
-        if name in accelerator and not isinstance(accelerator[name], bool):
-            raise ValueError(f"train.accelerator.{name} must be a boolean")
-    zero_copy = accelerator.get("comm_fusion_zero_copy")
+    fsdp = optional_mapping(train, "fsdp_config")
+    for name in ("reference_cpu_offload", "offload_during_rollout"):
+        if name in train and not isinstance(train[name], bool):
+            raise ValueError(f"train.{name} must be a boolean")
+    if not isinstance(fsdp.get("enable_offload", False), bool):
+        raise ValueError("train.fsdp_config.enable_offload must be a boolean")
+    zero_copy = fsdp.get("comm_fusion_zero_copy")
     if zero_copy is not None and not isinstance(zero_copy, bool):
-        raise ValueError("train.accelerator.comm_fusion_zero_copy must be a boolean or null")
+        raise ValueError("train.fsdp_config.comm_fusion_zero_copy must be a boolean or null")
     if not isinstance(train.get("gradient_sync_each_micro_batch", False), bool):
         raise ValueError("train.gradient_sync_each_micro_batch must be a boolean")
-    if uses_colocated_vllm(config) and not accelerator.get("cpu_offload", False):
+    if uses_colocated_vllm(config) and not fsdp.get("enable_offload", False):
         if algorithm.name != "grpo":
             raise ValueError("Colocated device-resident training requires GRPO")
 
-    reference_offload = accelerator.get("reference_cpu_offload", accelerator.get("cpu_offload", False))
-    if reference_offload != accelerator.get("cpu_offload", False) and algorithm.name != "grpo":
+    reference_offload = train.get("reference_cpu_offload", fsdp.get("enable_offload", False))
+    if reference_offload != fsdp.get("enable_offload", False) and algorithm.name != "grpo":
         raise ValueError("Independent Reference offload requires GRPO")
-    if accelerator.get("offload_during_rollout", False) and (
+    if train.get("offload_during_rollout", False) and (
         not uses_colocated_vllm(config) or algorithm.name != "grpo"
         or parse_distillation_config(config.get("distillation")).enabled or "reward_model" in config
     ):
@@ -833,9 +833,10 @@ def _validate_training_optimizer(train: Mapping[str, Any], rollout: Mapping[str,
     if not isinstance(no_decay, (list, tuple)) or any(not isinstance(name, str) for name in no_decay):
         raise ValueError("train.optimizer.no_decay_params must be a list of parameter-name strings")
     main_params = _optimizer_fp32_main_params(optimizer)
-    mixed_precision = required_mapping(train, "mixed_precision")
+    mixed_precision = optional_mapping(train, "mixed_precision")
+    precision = optional_mapping(optional_mapping(train, "fsdp_config"), "mix_precision")
     if main_params and (not mixed_precision.get("enabled", True) or
-                        _normalize_dtype_name(mixed_precision.get("reduce_dtype", "float32")) != "float32"):
+                        _normalize_dtype_name(precision.get("reduce_dtype", "float32")) != "float32"):
         raise ValueError("FP32 main parameters require enabled mixed precision and float32 gradient reduction")
     if algorithm.requirements.roles.critic:
         _validate_critic(train, rollout, model)
@@ -859,7 +860,7 @@ def _validate_dynamic_batching(config: Mapping[str, Any], model_registration: Mo
         if train.get(field) is not None:
             _positive_integer(train, field, "train")
     if any(train.get(field) is not None for field in token_budgets):
-        if (model_registration.family != "qwen3" or int(accelerator.get("tp", 1)) != 1
+        if (model_registration.family != "qwen3" or int(accelerator.get("tp_size", 1)) != 1
                 or algorithm.name != "grpo" or parse_distillation_config(config.get("distillation")).enabled):
             raise ValueError(
                 "Dynamic Actor batching requires Qwen3 dense TP1 GRPO with consistency off, no distillation"
@@ -880,11 +881,12 @@ def _validate_accelerator_options(
             raise ValueError("train.accelerator.sequence_parallel requires the explicit shared PIK recipe")
         if train.get("token_log_probs_mode", "dense") != "dense":
             raise ValueError("PIK SP currently requires train.token_log_probs_mode=dense")
-    for field, supported in (("loss_parallel", False),
-                             ("reshard_after_backward", False), ("requires_grad_sync", True)):
-        value = accelerator.get(field, supported)
-        if not isinstance(value, bool) or value is not supported:
-            raise ValueError(f"train.accelerator.{field} currently requires {supported}")
+    if accelerator.get("loss_parallel", False) is not False:
+        raise ValueError("train.accelerator.loss_parallel currently requires False")
+    fsdp = optional_mapping(train, "fsdp_config")
+    for field, supported in (("reshard_after_backward", False), ("requires_grad_sync", True)):
+        if fsdp.get(field, supported) is not supported:
+            raise ValueError(f"train.fsdp_config.{field} currently requires {supported}")
     if "plan_overrides" not in train or not isinstance(train["plan_overrides"], list):
         raise ValueError("train.plan_overrides must explicitly declare a list of HP rules")
 
@@ -920,9 +922,9 @@ def validate_config(config: Mapping[str, Any], algorithm: RLAlgorithm) -> None:
     _validate_model_and_data_paths(model, data, evaluation)
     _validate_training_sizes(train, rollout, data, algorithm, agentic)
     _validate_evaluation(evaluation)
-    validate_rollout_and_agentic(rollout, agentic, accelerator, model_registration)
+    validate_rollout_and_agentic(rollout, agentic, train, model_registration)
     if rollout.get("engine") != "vllm":
-        _ = _trainer_topology(accelerator)
+        training_layout(train)
     checkpoint = required_mapping(train, "checkpoint")
     _validate_checkpoint(checkpoint)
     if rollout.get("engine") == "vllm" and optional_mapping(rollout, "vllm").get("sleep_level", 1) == 2:
@@ -1007,8 +1009,8 @@ def _validate_reward_model(config: Mapping[str, Any], model_registration: ModelR
     if reward.get("deployment") != "colocated" or not uses_colocated_vllm(config):
         raise ValueError("reward_model requires colocated vLLM rollout")
     train = required_mapping(config, "train")
-    if not required_mapping(train, "accelerator").get("cpu_offload", False):
-        raise ValueError("Colocated reward_model requires train.accelerator.cpu_offload=true")
+    if not optional_mapping(train, "fsdp_config").get("enable_offload", False):
+        raise ValueError("Colocated reward_model requires train.fsdp_config.enable_offload=true")
     scorer = reward.get("scorer")
     try:
         load_reward_function(scorer)
@@ -1038,7 +1040,7 @@ def _validate_token_log_probs(config: Mapping[str, Any], model: ModelRegistratio
     if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or not 0 < chunk_size <= 512:
         raise ValueError("train.token_log_probs_chunk_size must be an integer between 1 and 512")
     if mode == "selected_chunked" and (
-        model.family not in ("qwen3", "qwen3_5") or int(train["accelerator"].get("tp", 1)) != 1
+        model.family not in ("qwen3", "qwen3_5") or int(train["accelerator"].get("tp_size", 1)) != 1
         or algorithm.name != "grpo"
         or parse_distillation_config(config.get("distillation")).enabled
     ):
@@ -1112,7 +1114,7 @@ def validate_async_config(config: Mapping[str, Any]) -> AsyncTrainingConfig:
     train = config.get("train", {})
     vllm, accelerator = rollout.get("vllm", {}), train.get("accelerator", {})
     runner, turns = agent.get("runner", "internal"), agent.get("max_turns", 1)
-    candidates, dp_size = rollout.get("num_return_sequences", 0), accelerator.get("dp_shard", 1)
+    candidates, dp_size = rollout.get("num_return_sequences", 0), training_layout(train).dp_size
     _require_async(data.get("num_workers", 0) == 0 and not data.get("pin_memory", False),
              "Async CPU source requires num_workers=0 and pin_memory=false")
     _require_async(config.get("algorithm", {}).get("name") == "grpo", "Asynchronous training supports GRPO only")
@@ -1132,9 +1134,8 @@ def validate_async_config(config: Mapping[str, Any]) -> AsyncTrainingConfig:
     _require_async("reward_model" not in config and not config.get("distillation", {}).get("enabled", False),
              "Model rewards and distillation are not validated for asynchronous training")
     _require_async(config.get("model", {}).get("name") == "qwen3", "Async recipe supports Qwen3 dense only")
-    _require_async(all(accelerator.get(key, 1) == 1 for key in ("cp", "pp", "dp_replicate", "ep", "edp_shard")),
+    _require_async(all(accelerator.get(key, 1) == 1 for key in ("cp_size", "pp_size", "ep_size", "vp_size")),
              "Unsupported async parallel topology")
-    _require_async(_async_integer(dp_size), "dp_shard must be an explicit positive size")
     _require_async(settings.max_buffer_groups >= dp_size * settings.groups_per_dp_rank,
                    "Buffer must hold a global batch")
     mini, micro = train["response_mini_batch_size"], train["micro_batch_size"]
@@ -1149,10 +1150,11 @@ def _validate_colocate_topology(config: Mapping[str, Any]) -> int:
     """Require one FSDP world sharing its devices with a single rollout TP replica."""
     rollout, train = required_mapping(config, "rollout"), required_mapping(config, "train")
     vllm, accelerator = required_mapping(rollout, "vllm"), required_mapping(train, "accelerator")
-    dp_size = accelerator.get("dp_shard")
+    dp_size = training_layout(train).dp_size
+    fsdp = optional_mapping(train, "fsdp_config")
     _require_async(_async_integer(dp_size, 2), "Colocate async requires at least two FSDP ranks")
     _require_async(all(_async_integer(accelerator.get(key, 1)) and accelerator.get(key, 1) == 1
-                       for key in ("tp", "cp", "pp", "dp_replicate", "ep", "edp_shard")),
+                       for key in ("tp_size", "cp_size", "pp_size", "ep_size", "vp_size")),
                    "Colocate async supports FSDP with training TP/CP/PP/EP equal to one")
     _require_async(config.get("model", {}).get("name") == "qwen3", "Colocate async requires Qwen3 dense")
     _require_async(config.get("algorithm", {}).get("name") == "grpo", "Colocate async supports GRPO only")
@@ -1162,14 +1164,14 @@ def _validate_colocate_topology(config: Mapping[str, Any]) -> int:
                    and _async_integer(vllm.get("tensor_parallel_size"))
                    and vllm.get("tensor_parallel_size") == dp_size,
                    "Colocate async requires rollout DP=1 and TP=training world size")
-    _require_async(accelerator.get("cpu_offload") is True
-                   and accelerator.get("reshard_after_forward", True) is True,
+    _require_async(fsdp.get("enable_offload") is True
+                   and fsdp.get("reshard_after_forward", True) is True,
                    "Colocate async requires CPU offload and reshard_after_forward")
     _require_async("visible_devices" not in vllm, "Colocated rollout inherits training devices")
     if "WORLD_SIZE" in os.environ:
         _require_async(int(os.environ["WORLD_SIZE"]) == dp_size
                        and int(os.environ.get("LOCAL_WORLD_SIZE", str(dp_size))) == dp_size,
-                       "Colocate async requires a single-node torchrun world matching dp_shard")
+                       "Colocate async requires a single-node torchrun world matching train.world_size")
     return dp_size
 
 

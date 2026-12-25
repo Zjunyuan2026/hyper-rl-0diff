@@ -41,11 +41,18 @@ class ModelFamily:
     builder_target: str
     gqa_factory: str | None
     row_projections: tuple[str, ...]
+    attention_backend: str
+    ep_backends: tuple[str, ...] = ()
     attention_attribute: str = "self_attn"
     attention_output: str = "o_proj"
-    in_process_only: bool = False
+    checkpoint_registration: str | None = None
     expert_paths: Callable[[Any], Iterable[str]] | None = None
     expert_weight_suffix: str | None = None
+
+    @property
+    def uses_hp_checkpoint(self) -> bool:
+        """HP checkpoints bring their own config class and model factory."""
+        return self.checkpoint_registration is not None
 
     @property
     def rollout_target(self) -> str:
@@ -56,6 +63,19 @@ class ModelFamily:
     def moe(self) -> bool:
         """A routed-expert model must declare its authoritative HP router."""
         return "moe_block" in self.execution_targets
+
+    def rollout_experts(self, ep_size: int, selection: str | None = None) -> str:
+        """Choose one implementation for the resolved inference ownership, before graph capture."""
+        if type(ep_size) is not int or ep_size < 1:
+            raise ValueError("EP size must be a positive integer")
+        if not self.moe and ep_size != 1:
+            raise ValueError("Dense unified execution does not use expert parallelism")
+        options = self.ep_backends if ep_size > 1 else (("local",) if self.moe else ("none",))
+        if selection is None:
+            return options[0]
+        if selection not in options:
+            raise ValueError(f"{self.model_type} EP={ep_size} requires consistency.moe_backend in {options}")
+        return selection
 
     def execution_types(self) -> dict[str, type]:
         """Load authoritative forward owners only in a model execution process."""
@@ -68,6 +88,8 @@ def _index(families: Iterable[ModelFamily]) -> dict[str, ModelFamily]:
     for family in families:
         if not isinstance(family, ModelFamily):
             raise TypeError("Expected ModelFamily in FAMILIES")
+        if bool(family.ep_backends) != family.moe:
+            raise ValueError(f"EP backends and router disagree for {family.model_type}")
         if family.model_type in result:
             raise ValueError(f"Duplicate unified model type {family.model_type}")
         if family.vllm_architecture in architectures:
@@ -88,9 +110,9 @@ def _families() -> dict[str, ModelFamily]:
     )
 
 
-def model_families(*, include_in_process: bool = False) -> tuple[ModelFamily, ...]:
-    """List distributed worker families, optionally including direct-engine adapters."""
-    return tuple(family for family in _families().values() if include_in_process or not family.in_process_only)
+def model_families() -> tuple[ModelFamily, ...]:
+    """List all registered families, including workers using an HP checkpoint."""
+    return tuple(_families().values())
 
 
 def get_model_family(model_type: str) -> ModelFamily:

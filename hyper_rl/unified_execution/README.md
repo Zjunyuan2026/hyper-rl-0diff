@@ -1,77 +1,100 @@
-# Unified Execution
+# Ascend BF16 训推一致性使用指南
 
-Hyper-RL 让训练和推理复用 HyperParallel（HP）的模型、权重语义和关键数值计算。
-模型目录负责选择组件。HP 管理训练和并行布局，vLLM 管理调度、缓存和采样。
+在 Hyper-RL 的同步 GRPO 中，训练和推理各自构建 HyperParallel（HP）模型。vLLM 继续负责排队、分页 KV、前缀复用、分块 Prefill、图回放和采样。验收时，固定策略版本、token 前缀、逻辑位置和实际采样动作，检查三份原始 FP32 logprob 的位模式。
 
-[DeepSeek-V4.1 训推一致性设计](docs/deepseek_v41.md)介绍两端如何共用 HP 模型、
-对齐整段与分页 Attention 的计算，并在保持 MoE 数值一致的同时回放局部静态图。
+- **R** 是 vLLM 在采样时保留的原始分数。
+- **O** 是 Actor 在更新前、关闭梯度后独立重算的分数。
+- **T** 是 GRPO 损失实际使用的带梯度前向分数。
 
-## 从模型出发
+[实现原理和代码地图](docs/architecture.md) · [Qwen3 详细推导](../../docs/unified_execution_guide.md) · [DS4.1 算子与并行](docs/deepseek_v41.md) · [A2 记录](docs/deepseek_v41_roadmap.md)
 
-| 模型 | 训练和建模 | 推理入口 | 验证范围 |
+## 1. 选择配方
+
+从完整 YAML 开始。表中的卡数指总设备数，跨节点时按集群启动器分配。`torchrun` 只启动训练进程，Hyper-RL 负责启动 vLLM。
+
+| 模型与入口 | 训练 | 推理 | 使用场景 |
 | --- | --- | --- | --- |
-| [Qwen3 / Qwen3-MoE](models/qwen3/registration.py) | [HP 构造和分片](../workers/adapters/qwen3.py)、[GQA 转换](models/qwen3/attention.py) | [编译注册](models/qwen3/entrypoints.py)、[worker](models/qwen3/rollout.py) | [分布式配方与拓扑](../../examples/consistency/README.md) |
-| [DeepSeek-V4.1](models/deepseek_v41/registration.py) | [共享工厂](models/deepseek_v41/builder.py)、[动作打分](models/deepseek_v41/training.py) | [直接注册](models/deepseek_v41/rollout.py)、[增量 Attention](models/deepseek_v41/attention.py)、[MoE](models/deepseek_v41/moe.py) | [BF16、分页缓存和单机 EP 配方](models/deepseek_v41/README.md) |
+| [Qwen3-4B 双卡](../../examples/consistency/configs/qwen3_4b_rl.yaml) | TP2、SP | TP2 | 完整 Dense 权重，两步验收 |
+| [Qwen3-4B 八卡](../../examples/gsm8k/configs/qwen3_4b_gsm8k_unified_50step.yaml) | TP1、稠密分片 8 | DP4、TP2 | 跨 TP 的长配方 |
+| [Qwen3-30B-A3B 前四层](../../examples/consistency/configs/qwen3_moe_4l_rl.yaml) | TP4、SP、EP4 | DP2、TP2、EP4 | 四卡检查静态图和权重发布，另有 [CP/PCP 配方](../../examples/consistency/configs/qwen3_moe_4l_cp_rl.yaml) |
+| [Qwen3-30B-A3B 完整模型](../../examples/gsm8k/configs/qwen3_30b_a3b_gsm8k_unified_16npu.yaml) | TP2、EP8 | DP8、TP2、EP16 | 16 卡配方，单机四卡结果不能代替此项验收 |
+| [DS4.1 A2 双卡](../../examples/gsm8k/configs/deepseek_v41_unified_2npu.yaml) | DP2、EP2、VP1 | DP2、EP2 | 共卡，IPC，休眠 Level 1 |
+| [DS4.1 A2 四卡](../../examples/gsm8k/configs/deepseek_v41_unified_4npu.yaml) | 0、1 卡，DP2、EP2 | 2、3 卡，DP2、EP2 | 分卡，HCCL，训练进程数为 2 |
+| [DS4.1 A2 八卡](../../examples/gsm8k/configs/deepseek_v41_unified_8npu.yaml) | DP2、CP4、EP8、VP8，稠密分片 8 | DP8、EP8 | 共卡，IPC，休眠 Level 2 |
 
-Qwen3 的训练入口是 [Trainer 构建](../trainer/build.py)。[vLLM 插件](../rollout/vllm_plugin.py)
-只注册支持分布式 Trainer 协议的模型。DS4.1 直接调用 `register_replay(ModelRegistry)`，
-支持同一调度流的多卡专家分片，尚未接入 Trainer 的分桶发布。
+DS4.1 限定 910B4 上的裁剪文本模型、BF16、TP1、推理 PCP1。训练逻辑 DP 由 HP 从进程数和计算网格推导。EP、VP 共用已有设备。`train.fsdp_config` 单独描述参数分片，分片度不再乘到进程数里。各配方的验证边界见[并行和验收记录](docs/deepseek_v41_roadmap.md)。
 
-## 从组件出发
+## 2. 准备运行环境
 
-| 位置 | 放什么 | 示例 |
-| --- | --- | --- |
-| 根目录 | 两端共享的协议、计划和进程级数值策略 | [配置与指纹](contract.py)、[替换计划](execution_plan.py)、[Level 3](batch_invariant.py) |
-| [models/](models/) | 模型身份、层路径、配方限制、绑定流程和结构校验 | [注册表](models/registry.py)、[结构检查](models/structure.py) |
-| [modules/](modules/) | 装在 HP 模块上的替换或绑定，保留 YAML 的工厂路径 | [GQA](modules/grouped_query_attention.py)、[PIK](modules/row_parallel_linear.py)、[CSA2](modules/compressed_sparse_attention.py)、[mHC](modules/shifted_mhc.py) |
-| [ops/](ops/) | 计算、数据布局及硬件接口，接收明确的张量和通信组 | [FlashAttention V4](ops/attention/flash_attention_v4.py)、[Paged SparseMLA](ops/attention/paged_sparse_mla.py)、[专家路由](ops/moe/routing.py) |
-| [training/](training/) | 训练侧跨模型适配 | [GQA 与 CP](training/grouped_query_attention.py)、[空专家梯度](training/grouped_experts.py) |
-| [vllm/](vllm/) | vLLM 生命周期、通信域、调度元数据、分页和权重加载 | [并行上下文](vllm/parallel_context.py)、[分页 GQA](vllm/attention/paged_attention.py)、[权重发布](vllm/weight_loader.py) |
-| [patches/](patches/README.md) | 按上游源码树、硬件和算子维护的补丁 | [组合与版本](patches/__init__.py)、[只读检查](patches/__main__.py) |
+1. 在仓库根目录按 [Docker 说明](../../docker/README.md)安装运行时和 vLLM 插件，使用[固定 HP wheel](../../.artifacts/manifest.json)。当前 A2 配套环境为 CANN 9.2.1、PyTorch 2.10.0、torch-npu 2.10.0.post7、vLLM 和 vLLM-Ascend 0.30.0。训练进程、服务和 worker 必须使用同一份 Hyper-RL。
+2. Qwen3 需要带 canonical rowsum 修复的 `flash_attn_npu-0.5.0+hpbi1`。按[示例准备步骤](../../examples/consistency/README.md)挂载权重和 GSM8K，前四层 MoE 可用[裁剪脚本](../../examples/consistency/scripts/prepare_checkpoint.py)生成。
+3. DS4.1 需要[训练目录和增量推理目录](models/deepseek_v41/README.md#在正式-synctrainer-中按桶发布)。二者使用同一初始权重、tokenizer 和 Engram 资产。设置 `HYPER_RL_V41_TRAIN_VENDOR`、`HYPER_RL_V41_ROLLOUT_VENDOR`，分别加载连续和分页 SparseFlashMLA。检查 SHMEM 网卡、HCCL 缓冲、共享内存和主机注册额度。
+4. [补丁清单](patches/README.md)给出构建树和依赖。A2 对齐方案使用 `train-aligned`、`paged-aligned`、`indexer`、`indexer-stride`。`mega-moe` 只给 CANN MegaMoE 使用。运行 `python -m hyper_rl.unified_execution.patches` 只列举补丁，运行时不会自动修改第三方包。
 
-## MoE 的复用边界
+## 3. 统一组件配置
 
-门控结果和共享专家由模型保留。两个模型都经 [ExpertLayout 和 run_experts](ops/moe/routing.py)
-确定专家归属、整理路由张量，保持 TopK 顺序并返回来源行。每个后端负责自己的权重布局和加权合并。
-独立调度的来源可能为零行，同步调度则用等长分块和设备掩码。这两种通信约定不能相互代替。
+三个模型共用 `consistency` 区块。以 Qwen3-30B-A3B 为例，完整 YAML 还包含模型路径、HP 替换计划、调度和发布设置。
 
-| 选择 | 模型绑定 | 数据流 |
-| --- | --- | --- |
-| [AllGather](vllm/moe/all_gather.py) | Qwen3-MoE 的 [HP 模块替换](vllm/moe/grouped_experts.py) | 根据 TP/SP/DP/PCP 去掉重复来源，交换激活和 ID，恢复未加权槽位，再用 HP 的 unpermute 合并 |
-| [MC2](ops/moe/mc2.py) | [DS4.1 EP](models/deepseek_v41/moe.py) | Dispatch V2 → HP GMM 和激活 → Combine V2 |
-| [CANN MegaMoE](ops/moe/cann_megamoe.py) | [DS4.1 EP](models/deepseek_v41/moe.py) | 对称缓冲和融合计算，使用已验证的 BF16 内核，发布后原址刷新 |
-
-Qwen3 的图算子显式传入本层权重，DS4.1 绑定本地专家模块并捕获 [MoE 局部图](models/deepseek_v41/moe_graph.py)。
-要为 Qwen3 切换后端，需先验证独立 DP 进度、SP/PCP 来源归属、空 rank、激活精度和跨版本发布。
-保留现有 AllGather 选路，未承诺三个后端可在所有拓扑下互换。
-
-## 接入第三个模型
-
-1. 添加 `models/<family>/__init__.py` 和 `registration.py`。后者导出由 `ModelFamily` 组成的
-   `FAMILIES` 元组。参照 [Qwen3](models/qwen3/registration.py) 或 [DS4.1](models/deepseek_v41/registration.py)。
-   模型类型与 vLLM 架构名必须唯一，注册阶段只导入轻量描述，运行时类用完整路径指定。
-2. 将模型专有的层定位、配置转换、权重约定和 worker 放在模型目录。先复用 HP 工厂。
-   使用 GQA 的模型可声明 `gqa_factory`。只有实际需要时才声明专家路径和逻辑权重后缀。
-3. 同一数学计算放在 `ops/`，HP 绑定放在 `modules/`。依赖调度、缓存或 vLLM 通信域的部分放在
-   `vllm/`。新增硬件补丁时登记上游版本和适用组合。避免拷贝整套模型前向或后端选路。
-4. 直接引擎适配先设置 `in_process_only=True`。开放分布式 Trainer 前还需接入模型校验、权重同步、
-   采样和训练流程。以[接入大纲](../../docs/unified_execution_design.md)和
-   [Qwen3 实现指南](../../docs/unified_execution_guide.md)核对每个边界。
-5. 增加注册、替换、状态重载及不支持组合的测试。再用真实设备验证同一动作的分数、跨批次、
-   图回放和不同并行布局。CPU 单测只覆盖软件契约。
-
-## 开发与验证
-
-在 Hyper-RL 仓库根目录运行以下命令。
-
-```bash
-python -m hyper_rl.unified_execution.patches
-python -m pytest -q tests/ut/unified_execution tests/ut/rollout/test_unified_runtime.py
+```yaml
+consistency:
+  schema_version: 1
+  mode: batch_invariant
+  attention_backend: flash_attention_npu_v4
+  moe_backend: all_gather
+  batch_invariant:
+    provider: torch_npu_level3
+    fill_uninitialized_memory: false
 ```
 
-Qwen3 和 DS4.1 共用 [HP 5d16466e 的本地构建](../../.artifacts/manifest.json)。
-按[离线安装说明](../../docs/installation.md)准备环境，训练和推理使用相同的 HP 版本。
-Qwen3 Dense 的 RMSNorm 直接使用 HP 的 `RMSNorm`，GQA 通过
-[模型转换工厂](models/qwen3/attention.py)保留已加载的 QKV 权重。
-CP 通过 HP 的 `build_cp_grouped_query_attention` 显式指定 KV、Ulysses 和 Ring 规模。
-项目中的 YAML 直接声明当前工厂，更新外部配方时应同步替换失效的目标路径。
+| `model.name` | `attention_backend` | `moe_backend` 选择 | HP 训练组件 |
+| --- | --- | --- | --- |
+| `qwen3` | `flash_attention_npu_v4` | `none` | GQA、PIK 行投影，普通 MLP |
+| `qwen3_moe` | `flash_attention_npu_v4` | EP1 为 `local`，EP>1 默认 `all_gather`，可选 `all_gather_rs` | GQA、PIK、HP GroupedExperts，两端共用专家 FFN |
+| `deepseek_v41` | `sparse_flash_mla` | EP1 为 `local`，EP>1 默认 `mc2`，可选 `cann_megamoe` | HP 融合工厂，EP1 用 GMM，多卡用 Hyper-Multicore MegaMoE Push |
+
+`moe_backend` 指定推理专家执行方式。DS4.1 的值必须与增量目录 `config.json` 一致。Qwen3 经 `rollout.vllm.expert_parallel_size` 指定 HP 分片，不打开 vLLM 自己的专家切分。DS4.1 多卡由 vLLM 建立 DP=EP 的通信组，需要 `enable_expert_parallel: true`。
+
+- Qwen3 使用 `train.plan_overrides` 显式声明替换。`num_leaves: auto` 在训练和推理构建之前共同解析。`all_gather_rs` 只用于推理 TP>1、SP 关闭、EP 包含多个完整连续 TP 组的配置。它减少结果回传范围，对专家输入的收集量没有影响。
+- DS4.1 使用 `model.training_backend: deepseek_v41_ascend_bf16`、`model.indexer_backend: cann` 和 `train.plan_overrides: []`。`model.engram_storage: shared_host` 让同机训练 VP 和推理 UVA 共享冻结大表，`device` 可用于对照。完整 Decode 图选择 `FULL_DECODE_ONLY`、`mode: 0`、至少一次预热，关闭异步调度和嵌套 MoE 局部图。
+- 所有数值配方均设 `rollout.vllm.batch_invariant: false`，不要设置 `VLLM_BATCH_INVARIANT=1`。Level 3 由 HP 统一设置。`sleep_level` 控制内存生命周期，与数值确定性等级无关。
+
+## 4. 先验收，再启动常规训练
+
+在已准备好设备、数据和算子的仓库根目录运行。下面的双卡示例可替换为表中其他 YAML，同时调整可见卡和训练进程数。
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1
+recipe=examples/consistency/configs/qwen3_4b_rl.yaml
+torchrun --standalone --nproc-per-node=2 examples/consistency/scripts/run_consistency.py \
+  "$recipe" --audit-actions --report /results/qwen3_4b/consistency.json
+```
+
+DS4.1 八卡共卡可用同一入口。四卡分离时只让训练进程看到训练卡，另在 YAML 指定推理卡。
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 HCCL_BUFFSIZE=384
+recipe=examples/gsm8k/configs/deepseek_v41_unified_8npu.yaml
+torchrun --standalone --nproc-per-node=8 examples/consistency/scripts/run_consistency.py \
+  "$recipe" --train.max_steps=2 --audit-actions --report /results/ds41/consistency.json
+```
+
+[验收脚本](../../examples/consistency/scripts/run_consistency.py)默认检查 R 与 O 的最大、平均绝对差。`--audit-actions` 进一步在每次参数更新前对 R、O、T 做逐位检查。它要求从头启动、每步记录诊断、`old_log_prob_source: actor`、原始分数、每轮只更新一次。检查报告须同时满足 `passed: true`、`audit_actions: true`、逐步 `audited_actions > 0`、`bit_mismatches: 0`，并核对 `sampled_version`。
+
+常规训练用 `torchrun --standalone --nproc-per-node=8 scripts/train_rl.py "$recipe"` 启动上述八卡配置。常规入口不安装诊断钩子。验收通过只覆盖被检查版本上的有效采样动作。判断学习是否发生，还要检查奖励分布、梯度和更新后重新采样的结果。测性能时关闭动作审计。
+
+## 5. 当前验收边界
+
+- Qwen3-4B 完整模型和 Qwen3-30B-A3B 前四层分别用双卡、四卡运行两轮同步 GRPO，启用 `FULL_AND_PIECEWISE` 并确认回放。两组各 256 个有效动作三路逐位一致。短回答的 GSM8K 规则奖励均为零，不能据此判断训练收益。
+- 同一套四层 Qwen3-MoE 配方用[组内测试奖励](../../tests/st/_deepseek_v41_reward_fixture.py)单独验收 `all_gather` 和 `all_gather_rs`。每条路径都完成两轮非零更新与发布，各 256 个动作逐位一致。训练为 TP4、SP、EP4，推理为 DP2、TP2、EP4。
+- DS4.1 四层裁剪模型的四卡分卡回归通过 5 次非零更新、960 个动作。八卡共卡回归通过 32 次非零更新、6,144 个动作和 256 次 Level 2 休眠与唤醒。两种部署均验证了共享 Engram、完整 Decode 图和分桶发布。[详细记录](docs/deepseek_v41_roadmap.md)区分了真实任务奖励与合成压力测试。
+- 这些结果不覆盖 16 卡完整 Qwen3-30B-A3B、完整 DS4.1 权重、A5 低精度、跨节点吞吐或所有并行度组合。
+
+## 6. 失败时先定位哪一段
+
+| 现象 | 首先核对 |
+| --- | --- |
+| 模型尚未启动就报错 | 注册名与 `model.name`、两端分片度、组件选择、checkpoint 元数据、vendor 和 wheel |
+| 第一次 Prefill 正常，分块或 Decode 后出现位差 | 按请求恢复绝对位置，检查页表、缓存命中长度、SWA 计算块和 TopK 截止处同分 |
+| 更换 TP、EP 或加入另一条请求后出现位差 | PIK 叶数、TP 副本归属、空来源是否参与通信、加权顺序和权重版本 |
+| 更新后第一条请求开始偏离 | 桶确认、权重原址写入、派生权重刷新、旧前缀失效和休眠后映射 |
+| 报告有零差值却没有学习 | 确认实际动作非空、独立重算、组内奖励有差异、梯度非零且参数发生变化 |

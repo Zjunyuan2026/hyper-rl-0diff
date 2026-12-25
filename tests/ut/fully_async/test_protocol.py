@@ -289,7 +289,7 @@ def recipe() -> dict:
                     "top_p": 1., "top_k": 0, "vllm": {"deployment": "disjoint"}},
         "agentic": {"max_turns": 1, "interaction_mode": "single_turn"},
         "train": {"micro_batch_size": 1, "response_mini_batch_size": 2,
-                  "accelerator": {"dp_shard": 1}},
+                  "world_size": 1, "accelerator": {}},
     }
 
 

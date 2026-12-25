@@ -1,0 +1,167 @@
+--- a/hyper_multicore/modules/mega_mhc/function.py
++++ b/hyper_multicore/modules/mega_mhc/function.py
+@@ -18,2 +18,4 @@
+
++from contextlib import contextmanager
++from contextvars import ContextVar
+ from functools import lru_cache
+@@ -37,2 +39,36 @@
+ from .plan import MegaMhcPlan, build_mega_mhc_plan
++
++
++# The decoder owns these tensors for the lifetime of all captured graphs.
++# A training/prefill LRU eviction must never release a captured device address.
++_DECODE_PLANS = ContextVar("mega_mhc_decode_plans", default=None)
++
++
++def prepare_mega_mhc_decode(capture_sizes, hidden_size: int, device: torch.device):
++    """Prebuild short inference plans outside capture and return a scoped selector.
++
++    Args:
++        capture_sizes: Token counts in the decoder's static graph buckets.
++        hidden_size: Width of one residual stream.
++        device: NPU on which the decoder resides.
++    """
++    index = device.index if device.index is not None else torch.npu.current_device()
++    cores = get_device_core_spec(index).num_cube_cores
++    plans = {
++        (rows, hidden_size, index, cores, DEFAULT_TOKEN_TILE): build_mega_mhc_plan(
++            rows, hidden_size, torch.device("npu", index), cores, decode=True
++        )
++        for rows in set(capture_sizes) if 1 <= rows <= 128
++    }
++
++    @contextmanager
++    def activate():
++        """Select this decoder's plans only for the current forward."""
++        token = _DECODE_PLANS.set(plans)
++        try:
++            yield
++        finally:
++            _DECODE_PLANS.reset(token)
++
++    return activate
+
+@@ -155,9 +191,7 @@
+         validate_mega_mhc_token_count(token_count, num_vector_cores)
+-    plan = _get_cached_plan(
+-        token_count,
+-        hidden_size,
+-        device_index,
+-        num_cube_cores,
+-        token_tile,
+-    )
++    key = (token_count, hidden_size, device_index, num_cube_cores, token_tile)
++    plans = None if need_backward or torch.is_grad_enabled() else _DECODE_PLANS.get()
++    plan = plans.get(key) if plans else None
++    if plan is None:
++        plan = _get_cached_plan(*key)
+     events = torch.zeros(plan.event_capacity * 4, dtype=torch.uint8, device=residual.device)
+--- a/hyper_multicore/modules/mega_mhc/plan.py
++++ b/hyper_multicore/modules/mega_mhc/plan.py
+@@ -26,3 +26,3 @@
+ from hyper_multicore.scheduler.builder import build_runtime_config
+-from hyper_multicore.scheduler.config import _validate_runtime_task_queues
++from hyper_multicore.scheduler.config import EVENT_INVALID_ID, _validate_runtime_task_queues
+
+@@ -55,2 +55,4 @@
+     token_tile: int = DEFAULT_TOKEN_TILE,
++    *,
++    decode: bool = False,
+ ) -> MegaMhcPlan:
+@@ -64,2 +66,3 @@
+         token_tile: Preferred token count per task.
++        decode: Use the short forward-only schedule for full decode graphs.
+     """
+@@ -71,2 +74,3 @@
+         token_tile,
++        decode=decode,
+     )
+@@ -78,2 +82,8 @@
+     )
++    if decode:
++        # Zero means the coarse training default in WorkerKernel, not busy polling.
++        for index in range(runtime_config.task_num):
++            task = runtime_config.all_tasks[index]
++            if task.dependent_event != EVENT_INVALID_ID:
++                task.dependency_poll_interval_us = 1
+     _validate_runtime_task_queues(runtime_config, runtime_config.event_capacity)
+--- a/hyper_multicore/modules/mega_mhc/graph.py
++++ b/hyper_multicore/modules/mega_mhc/graph.py
+@@ -162,2 +162,4 @@
+     wave_size: int,
++    post_count: int,
++    mapping_count: int,
+ ) -> None:
+@@ -178,7 +180,8 @@
+
+-    if len(post_task_ids) != tile_count:
+-        raise ValueError(f"Expected {tile_count} MhcPost tasks, got {len(post_task_ids)}.")
++    if len(post_task_ids) != post_count:
++        raise ValueError(f"Expected {post_count} MhcPost tasks, got {len(post_task_ids)}.")
+     for task_type, task_ids in pipeline_task_ids.items():
+-        if len(task_ids) != tile_count:
+-            raise ValueError(f"Expected {tile_count} {task_type.name} tasks, got {len(task_ids)}.")
++        expected = mapping_count if task_type == TaskType.TASK_MHC_MAPPING else tile_count
++        if len(task_ids) != expected:
++            raise ValueError(f"Expected {expected} {task_type.name} tasks, got {len(task_ids)}.")
+
+@@ -289,2 +292,5 @@
+
++    projection_tiles: int | None = None
++    projection_rows: int | None = None
++
+     def fill(self, cfg: RuntimeConfigC, op: OperatorNode, tsv: TaskSplitValue) -> None:
+@@ -297,4 +303,7 @@
+         """
+-        layout = build_event_layout(op.task_num)
+-        cfg.all_event_num_triggers[layout.final] = 2 * op.task_num
++        tiles = self.projection_tiles or op.task_num
++        rows = self.projection_rows or op.split_value
++        layout = build_event_layout(tiles)
++        # The final event joins every Mapping task and one RMSNorm per projection.
++        cfg.all_event_num_triggers[layout.final] = tiles + op.task_num
+         for task_index in range(op.task_num):
+@@ -305,3 +314,3 @@
+                 core_type=TaskAiCoreType.TASK_AICORE_VECTOR,
+-                dependent_event=layout.projection_base + task_index,
++                dependent_event=layout.projection_base + task_index * op.split_value // rows,
+                 trigger_event=layout.final,
+@@ -347,2 +356,4 @@
+     wave_size: int
++    post_count: int | None = None
++    mapping_count: int | None = None
+
+@@ -369,3 +380,6 @@
+             )
+-        _reorder_vector_task_waves(cfg, tsv, op.task_num, self.wave_size)
++        _reorder_vector_task_waves(
++            cfg, tsv, op.task_num, self.wave_size,
++            self.post_count or op.task_num, self.mapping_count or op.task_num,
++        )
+
+@@ -432,2 +446,4 @@
+     token_tile: int = DEFAULT_TOKEN_TILE,
++    *,
++    decode: bool = False,
+ ) -> tuple[ComputeGraph, TaskSplitValue]:
+@@ -440,2 +456,3 @@
+         token_tile: Preferred token count per task.
++        decode: Use the short forward-only schedule for full decode graphs.
+     """
+@@ -526,2 +543,15 @@
+     )
++    if decode:
++        if token_count > 128 or token_tile != DEFAULT_TOKEN_TILE:
++            raise ValueError("MegaMhc decode requires at most 128 tokens and 32-row projection tiles.")
++        # Only split token-local vector work. Each mapping slice stays inside
++        # one 32-row projection and all Post tasks share the opening barrier.
++        post_count = (token_count + 3) // 4
++        mapping_count = (token_count + 1) // 2
++        post.split_value = 4
++        post.split_spec = SplitSpec(None, lambda _: post_count, [0])
++        mapping.split_value = 2
++        mapping.split_spec = SplitSpec(None, lambda _: mapping_count, [0])
++        mapping.fill_config = _MappingFillConfig(tile_count, token_tile)
++        rms_norm.fill_config = _RmsNormFillConfig(2 * num_cube_cores, post_count, mapping_count)
+     graph = _assemble_forward_graph(

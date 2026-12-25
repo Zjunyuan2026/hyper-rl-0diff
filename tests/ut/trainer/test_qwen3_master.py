@@ -250,22 +250,24 @@ def test_scoped_fsdp_retie_precedes_shared_manager(monkeypatch, exclude_embeddin
     model = Qwen3ForCausalLM(tiny_config())
     model.lm_head.weight = torch.nn.Parameter(model.model.embed_tokens.weight.detach().clone())
     source_info = object()
+    factory = object()
     received = []
 
     ignored = {model.model.embed_tokens.weight} if exclude_embedding else None
 
     def parallelize(unused_manager: Any, value: torch.nn.Module, source_shard_info: Any = None,
-                    ignored_params: Any = None) -> torch.nn.Module:
+                    ignored_params: Any = None, placement_factory: Any = None) -> torch.nn.Module:
         """Check tied identity at the shared manager boundary."""
         del unused_manager
         assert value.lm_head.weight is value.model.embed_tokens.weight
         received.append(source_shard_info)
         assert ignored_params is ignored
+        assert placement_factory is factory
         return value
 
     monkeypatch.setattr(qwen3.FSDP2Manager, "parallelize", parallelize)
     manager = qwen3._Qwen3FSDP2Manager(FSDP2Config(), MeshContext())
-    assert manager.parallelize(model, source_info, ignored_params=ignored) is model
+    assert manager.parallelize(model, source_info, ignored_params=ignored, placement_factory=factory) is model
     assert received == [source_info]
 
 

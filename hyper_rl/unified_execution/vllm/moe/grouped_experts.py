@@ -27,7 +27,7 @@ from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts_famil
 from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelModuleSpec
 from hyper_parallel.models.replacement import module_replacement
 from hyper_rl.unified_execution.ops.moe.routing import run_experts
-from hyper_rl.unified_execution.vllm.moe.all_gather import AllGather, InputMajorWeights
+from hyper_rl.unified_execution.vllm.moe.all_gather import AllGather, ExpertWeights
 
 
 class RolloutEPGroupedExperts(GroupedExpertsModule):
@@ -48,8 +48,8 @@ class RolloutEPGroupedExperts(GroupedExpertsModule):
         """Pass this layer's live weight shards and router choices into the captured expert computation."""
         topk_ids, topk_weights = match_grouped_experts_inputs(topk_ids, topk_weights, kwargs)
         states = hidden_states.reshape(-1, hidden_states.shape[-1])
-        gate_up = local_target_tensor(self.gate_up_proj).transpose(-1, -2)
-        down = local_target_tensor(self.down_proj).transpose(-1, -2)
+        gate_up = local_target_tensor(self.gate_up_proj)
+        down = local_target_tensor(self.down_proj)
         return rollout_experts(states, topk_ids, topk_weights, gate_up, down, self.backend_key).view_as(hidden_states)
 
 
@@ -61,7 +61,7 @@ def rollout_experts(states: torch.Tensor, indices: torch.Tensor, weights: torch.
     from vllm.forward_context import get_forward_context  # pylint: disable=import-outside-toplevel
 
     backend = get_forward_context().no_compile_layers[backend_key]
-    return run_experts(backend, InputMajorWeights(gate_up, down), states, indices, weights)
+    return run_experts(backend, ExpertWeights(gate_up, down), states, indices, weights)
 
 
 @rollout_experts.register_fake
@@ -87,7 +87,7 @@ register_module_family(ModuleFamily(
 
 @torch.no_grad()
 def register_expert_backend(
-    model: torch.nn.Module, config: Any, topology: Any, prefix: str,
+    model: torch.nn.Module, config: Any, topology: Any, prefix: str, backend_name: str = "all_gather",
 ) -> AllGather:
     """Share communication state across layers; graph nodes carry explicit per-layer weights."""
     key = f"{prefix}.hyper_rl.experts" if prefix else "hyper_rl.experts"
@@ -96,7 +96,12 @@ def register_expert_backend(
         raise ValueError(f"Rollout experts already registered at {key}")
     layers = [module for module in model.modules() if isinstance(module, RolloutEPGroupedExperts)]
     group, = {layer.ep_group for layer in layers}
-    backend = AllGather(config, group, topology)
+    # HP compute_experts only reads the computation policy from self.
+    # Gate/up and down are explicit graph inputs, even after publication.
+    policy = layers[0].config
+    if policy.routing_weight_mode != "output" or any(layer.config != policy for layer in layers):
+        raise ValueError("Qwen3 EP requires one HP expert policy with output weighting")
+    backend = AllGather(config, group, topology, backend_name, layers[0].compute_experts)
     for layer in layers:
         for parameter in (layer.gate_up_proj, layer.down_proj):
             local = local_target_tensor(parameter)

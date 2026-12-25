@@ -31,6 +31,7 @@ except ModuleNotFoundError:  # Python 3.10
 from examples.gsm8k.scripts import deepseek_v41_compat
 from hyper_rl.config.deepseek_v41 import checkpoint_text, validate_deepseek_v41_parallel
 from hyper_rl.config.loader import load_config
+from hyper_rl.config.parallel import trainer_world_size
 
 
 def _view(source: Path, target: Path, *files: str) -> list[Path]:
@@ -56,7 +57,7 @@ def _prepare_models(root: Path, hf: Path, rollout: Path, *, crop: bool) -> None:
     assets = Path(os.environ.get("ENGRAM_ASSETS") or hf / "engram_assets.json").resolve()
     if not assets.is_file() and not os.environ.get("ENGRAM_ASSETS"):
         prepare_assets = importlib.import_module(
-            "hyper_parallel.models.deepseek_v41.tools.prepare_deepseek_v41_assets"
+            "hyper_parallel.models.deepseek_v41.engram_assets"
         ).prepare_deepseek_v41_assets
 
         assets = root / "engram_assets.json"
@@ -102,14 +103,15 @@ def _configure_training(cfg: dict, hf: Path, text: dict) -> None:
     train = cfg["train"]
     train["response_mini_batch_size"] = train["prompt_batch_size"] * cfg["rollout"]["num_return_sequences"]
     mesh = train["accelerator"]
-    world = mesh["dp_shard"] * mesh["tp"] * mesh.get("cp", 1)
+    world = trainer_world_size(train)
     experts = text["n_routed_experts"]
-    default_ep = math.gcd(world, experts) if mesh["tp"] > 1 else 1
+    default_ep = math.gcd(world, experts) if mesh["tp_size"] > 1 else 1
     ep = int(os.environ.get("EP") or default_ep)
-    mesh.update(ep=ep, edp_shard=int(os.environ.get("EDP_SHARD") or (world // ep if ep > 1 else 1)))
+    mesh["ep_size"] = ep
+    train["fsdp_config"]["edp_shard_size"] = int(os.environ.get("EDP_SHARD") or (world // ep if ep > 1 else 1))
     validate_deepseek_v41_parallel(cfg, str(hf), environment=os.environ)
     # Let Hyper-Parallel shard aligned vocabularies and gather logits (loss_parallel=false).
-    if mesh["tp"] > 1 and text["vocab_size"] % mesh["tp"] == 0:
+    if mesh["tp_size"] > 1 and text["vocab_size"] % mesh["tp_size"] == 0:
         plan = train["plan_overrides"]
         plan[:] = [rule for rule in plan if rule["match"] not in ("model.embed_tokens", "lm_head")]
 
@@ -137,7 +139,7 @@ def prepare(work: Path, cfg: dict) -> None:
     if runtime not in ("native", "compat"):
         raise ValueError("DEEPSEEK_V41_RUNTIME must be native or compat")
     print(f"[DeepSeek V4.1] model={mode} layers={text['num_hidden_layers']} experts={text['n_routed_experts']} "
-          f"ep={mesh['ep']} edp_shard={mesh['edp_shard']} runtime={runtime}")
+          f"ep={mesh['ep_size']} edp_shard_size={cfg['train']['fsdp_config']['edp_shard_size']} runtime={runtime}")
     _plugin_metadata(work, Path(__file__).resolve().parents[3])
     if runtime == "compat":
         deepseek_v41_compat.stage_compat(work, _view)

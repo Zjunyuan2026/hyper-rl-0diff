@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Expert parallelism for synchronized BF16 DS4.1 rollout on a single Ascend 910B node."""
+"""Expert parallelism for BF16 DS4.1 rollout on a single Ascend 910B node."""
 
 from functools import partial
 from typing import Any, Callable
@@ -24,6 +24,7 @@ from torch.nn import functional as F
 from hyper_rl.unified_execution.ops.moe.cann_megamoe import CannMegaMoE
 from hyper_rl.unified_execution.ops.moe.mc2 import MC2
 from hyper_rl.unified_execution.ops.moe.routing import ExpertLayout, run_experts
+from hyper_rl.unified_execution.vllm.moe.schedule import DPSchedule
 
 
 _EP_KERNELS = {"mc2": MC2, "cann_megamoe": CannMegaMoE}
@@ -43,12 +44,14 @@ def validate_backend(backend: str, recipe: dict[str, Any]) -> None:
 
 
 def validate_group(parallel: Any, experts: int) -> int:
-    """Admit one replicated dense stream using all ranks as an expert group."""
-    size = parallel.world_size
-    if (size not in (2, 4, 8) or not parallel.enable_expert_parallel or parallel.tensor_parallel_size != size
-            or parallel.data_parallel_size != 1 or parallel.pipeline_parallel_size != 1 or parallel.enable_eplb
+    """One EP group per node, with either independent DP queues or a shared TP queue."""
+    dp, tp = parallel.data_parallel_size, parallel.tensor_parallel_size
+    size = dp * tp
+    # external_launcher includes DP in world_size, the server's per-engine world does not.
+    if (size not in (2, 4, 8) or min(dp, tp) != 1 or parallel.world_size not in (tp, size)
+            or not parallel.enable_expert_parallel or parallel.pipeline_parallel_size != 1 or parallel.enable_eplb
             or parallel.decode_context_parallel_size != 1 or parallel.prefill_context_parallel_size != 1):
-        raise ValueError("DS4.1 EP requires synchronized TP=EP=2/4/8, DP=PP=CP=1 and no EPLB")
+        raise ValueError("DS4.1 requires DP=EP or TP=EP (2/4/8), other dimensions 1 and no EPLB")
     if not 6 <= experts <= 1024 or experts % size:
         raise ValueError("DS4.1 requires equally sized, nonempty expert shards and at least six experts")
     return size
@@ -64,9 +67,11 @@ def source_rows(hidden: torch.Tensor, rank: int, size: int) -> torch.Tensor:
 class ExpertParallel:
     """Share communication, masks and rank ownership across all HP MoE layers."""
 
+    schedule: DPSchedule | None = None
+
     def __init__(self, config: Any, backend: str, recipe: dict[str, Any]) -> None:
         # These groups exist only in initialized vLLM-Ascend workers.
-        from vllm.distributed import get_ep_group, get_tp_group
+        from vllm.distributed import get_dp_group, get_ep_group, get_tp_group
         from vllm_ascend.distributed.parallel_state import get_mc2_group
 
         validate_backend(backend, recipe)
@@ -76,9 +81,11 @@ class ExpertParallel:
         self.device = torch.device(config.device_config.device)
         if self.device.type != "npu" or "910B" not in torch.npu.get_device_name(self.device):
             raise ValueError("DS4.1 BF16 EP backends currently require Ascend 910B")
-        ep, tp, mc2 = get_ep_group(), get_tp_group(), get_mc2_group()
-        if ep.ranks != tp.ranks or ep.ranks != mc2.ranks or ep.world_size != self.size:
-            raise ValueError("DS4.1 requires matching TP, EP and MC2 rank order")
+        ep, mc2 = get_ep_group(), get_mc2_group()
+        independent = config.parallel_config.data_parallel_size > 1
+        source = get_dp_group() if independent else get_tp_group()
+        if ep.ranks != source.ranks or ep.ranks != mc2.ranks or ep.world_size != self.size:
+            raise ValueError("DS4.1 requires matching source, EP and MC2 rank order")
         self.rank = ep.rank_in_group
         self.layout = ExpertLayout(
             num_experts=self.experts, top_k=cfg["num_experts_per_tok"], hidden_size=cfg["hidden_size"],
@@ -86,11 +93,20 @@ class ExpertParallel:
             swiglu_limit=cfg["swiglu_limit"],
         )
         self.local = self.layout.local_count
-        self.group = tp.device_group
+        self.group = source.device_group
         limit = config.scheduler_config.max_num_batched_tokens
-        capacity = (limit + self.size - 1) // self.size
-        self._slots = torch.arange(capacity, device=self.device, dtype=torch.int32) * self.size + self.rank
-        self._active = torch.ones(capacity, device=self.device, dtype=torch.bool)
+        if independent:
+            from vllm_ascend.utils import should_skip_allreduce_across_dp_group
+
+            if should_skip_allreduce_across_dp_group(config):
+                raise ValueError("DS4.1 DP×EP requires vLLM cross-DP token synchronization")
+            capacity = limit
+            self.schedule = DPSchedule(capacity, self.device)
+            self._active = self.schedule.active
+        else:
+            capacity = (limit + self.size - 1) // self.size
+            self._slots = torch.arange(capacity, device=self.device, dtype=torch.int32) * self.size + self.rank
+            self._active = torch.ones(capacity, device=self.device, dtype=torch.bool)
         self._keys = set()
         self.kernel = _EP_KERNELS[backend](mc2.device_group, self.layout, min(capacity, 256))
         self._layers = []
@@ -118,9 +134,10 @@ class ExpertParallel:
             self._layers.append(mlp.experts)
             self.kernel.bind(mlp.experts)
             mlp.experts.forward = partial(self._route, mlp.experts)
-            mlp.forward = partial(self._forward, mlp.forward)
-        # Outside ACL graph capture and replay. Every layer sees the same live rows.
-        hp.model.layers[0].mlp.register_forward_pre_hook(self._prepare_mask)
+            if self.schedule is None:
+                mlp.forward = partial(self._forward, mlp.forward)
+        if self.schedule is None:
+            hp.model.layers[0].mlp.register_forward_pre_hook(self._prepare_mask)
         return hp
 
     def shard(self, name: str, value: torch.Tensor) -> torch.Tensor:
@@ -159,4 +176,11 @@ class ExpertParallel:
         return ordered[:, :hidden_states.size(1)]
 
     def _route(self, layer: nn.Module, x: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-        return run_experts(self.kernel, layer, x, ids, weights, self._active[:len(x)])
+        rows = len(x)
+        # In eager mode only dispatch needs padding. Captured inputs already span a common bucket.
+        if self.schedule is not None and rows < self.schedule.extent:
+            pad = (0, 0, 0, self.schedule.extent - rows)
+            x = F.pad(x, pad)
+            ids = F.pad(ids.reshape(rows, -1), pad)
+            weights = F.pad(weights.reshape(rows, -1), pad)
+        return run_experts(self.kernel, layer, x, ids, weights, self._active[:len(x)])[:rows]

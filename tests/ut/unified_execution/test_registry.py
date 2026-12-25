@@ -36,7 +36,7 @@ class TestRegistry(unittest.TestCase):
         program = """
 import sys
 from hyper_rl.unified_execution.models import model_families
-names = {x.model_type for x in model_families(include_in_process=True)}
+names = {x.model_type for x in model_families()}
 assert {"qwen3", "qwen3_moe", "deepseek_v41"} <= names
 assert not {"torch", "hyper_parallel", "vllm", "torch_npu"}.intersection(sys.modules)
 """
@@ -52,10 +52,9 @@ assert not {"torch", "hyper_parallel", "vllm", "torch_npu"}.intersection(sys.mod
 
     def test_distributed_entrypoints(self) -> None:
         """The plugin resolves only the requested distributed worker."""
-        direct = get_model_family("deepseek_v41")
         with patch.object(entrypoints, "resolve_runtime_symbol") as resolve:
             with self.assertRaises(AttributeError):
-                getattr(entrypoints, direct.vllm_architecture)
+                getattr(entrypoints, "UnknownArchitecture")
             resolve.assert_not_called()
             for family in model_families():
                 self.assertIs(getattr(entrypoints, family.vllm_architecture), resolve.return_value)

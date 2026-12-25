@@ -58,12 +58,12 @@ class Case:
     disjoint: bool = False
     resume: bool = False
     algorithm: str = "grpo"
-    dp_shard: int = 2
+    dp: int = 2
 
     @property
     def world(self) -> int:
         """Number of colocated trainer ranks."""
-        return self.dp_shard * self.tp
+        return self.dp * self.tp
 
     @property
     def cards(self) -> int:
@@ -71,7 +71,7 @@ class Case:
         return self.world * (2 if self.disjoint else 1)
 
 
-GRPO_MOE = Case("grpo-moe-8npu", tp=2, family="qwen3_moe", dp_shard=4)
+GRPO_MOE = Case("grpo-moe-8npu", tp=2, family="qwen3_moe", dp=4)
 CASES = (GRPO_MOE,)
 
 
@@ -86,7 +86,7 @@ def prepare_moe_config(mode: str, port: int, model: Path, data: Path, results: P
                           max_train_samples=32, shuffle=False, pin_memory=False)
     config["rollout"].update(num_return_sequences=4, max_new_tokens=32)
     vllm = config["rollout"]["vllm"]
-    vllm.update(port=port, data_parallel_size=GRPO_MOE.dp_shard, tensor_parallel_size=GRPO_MOE.tp,
+    vllm.update(port=port, data_parallel_size=GRPO_MOE.dp, tensor_parallel_size=GRPO_MOE.tp,
                 max_num_seqs=8, kv_cache_memory_bytes=2147483648)
     if mode == "unified":
         vllm["expert_parallel_size"] = GRPO_MOE.world
@@ -96,8 +96,9 @@ def prepare_moe_config(mode: str, port: int, model: Path, data: Path, results: P
         vllm["async_scheduling"] = False
         vllm.pop("compilation_config", None)
         vllm["weight_sync"]["bucket_size_mb"] = 32
-    config["train"]["accelerator"].update(dp_shard=GRPO_MOE.dp_shard, ep=4, edp_shard=2,
-                                         cpu_offload=False, reference_cpu_offload=True)
+    config["train"].update(world_size=GRPO_MOE.world, reference_cpu_offload=True)
+    config["train"]["accelerator"].update(ep_size=4)
+    config["train"]["fsdp_config"].update(dp_shard_size=GRPO_MOE.dp, edp_shard_size=2, enable_offload=False)
     # Keep AdamW on the BF16 actor shards to fit the eight-card training window.
     config["train"]["optimizer"].update(fp32_main_params=False, foreach=False)
     config["train"].update(max_steps=2, prompt_batch_size=2, micro_batch_size=1, response_mini_batch_size=8)
@@ -152,8 +153,9 @@ def _apply_dense_train_overrides(config: dict, case: Case, phase: int, ports: tu
     train.update(max_steps=max_steps, prompt_batch_size=2,
                  micro_batch_size=1 if case.runner != "internal" else 2,
                  response_mini_batch_size=8)
-    train["accelerator"].update(dp_replicate=1, dp_shard=2, tp=case.tp, ep=1,
-                                cpu_offload=True, activation_checkpoint="full")
+    train.update(world_size=case.world, activation_checkpoint="full")
+    train["accelerator"].update(tp_size=case.tp, ep_size=1)
+    train["fsdp_config"].update(dp_shard_size=case.dp, edp_shard_size=1, enable_offload=True)
     train["learning_gate"]["enabled"] = False
     checkpoints = results / "checkpoints"
     resume_step = "step_2" if case.name == "reward-model-resume" else "step_1"

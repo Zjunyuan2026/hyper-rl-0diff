@@ -8,6 +8,11 @@
 
 ## DeepSeek V4.1 单机同步训推测试
 
+[训练网格与参数分片](../../docs/architecture.zh.md#计算并行与参数分片)分别配置。
+`run_deepseek_v41_parallel.sh` 根据训练 DP、TP 和 CP 写入 `train.world_size`。
+默认沿用原配方的分片大小，即训练 DP。可用 `DP_SHARD_SIZE` 单独指定分片组大小。
+例如训练 DP2、TP1、CP4 可选 `DP_SHARD_SIZE=8`，每轮全局提示词数保持不变。
+
 从仓库根目录执行。训练和推理轮流使用同一组设备。启动参数依次为 **训练 DP、训练 TP、推理 DP、推理 TP**。训练 DP × TP × CP = 推理 DP × TP × PCP = 可见设备数。EP 复用训练设备。
 
 ### 4L4E 八卡训练 CP
