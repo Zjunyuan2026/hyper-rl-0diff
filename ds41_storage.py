@@ -135,7 +135,8 @@ def load(model_root: Path, metadata: Path, folder: Path, group, device, backends
     from ds41_model import skeleton, plan
     from ds41_experts import shard_experts
 
-    rank = dist.get_rank(group)
+    # A standalone vLLM default world has rank zero on every Die.
+    rank = group.rank()
     source = Shards(model_root, metadata)
     model = skeleton(model_root, metadata / "engram_released.json")
     mapping = plan(model, source.headers)

@@ -44,6 +44,8 @@ def initialize():
     if policy["level"] != 3:
         raise RuntimeError("Level 3 required")
     all_ranks, ep, pair = topology(host, port, rank, size)
+    if (all_ranks.rank(), ep.rank(), pair.rank()) != (rank, rank % (size // 2), rank // (size // 2)):
+        raise RuntimeError("Inconsistent HCCL member rank")
     if rank == 0:
         print("FLASH HCCL", size, ep.size(), pair.size(), flush=True)
     # Bind the continuous forward, metadata and gradient APIs before loading vLLM's paged vendor.

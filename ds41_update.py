@@ -49,7 +49,7 @@ def buckets(model, limit=16 * 1024 * 1024):
 def _reduce(batch, group, world):
     device = batch[0][1].device
     size = dist.get_world_size(group)
-    rank = dist.get_rank(group)
+    rank = group.rank() if group is not None else dist.get_rank()
     n = sum(length for _, _, _, length in batch)
     # Align each collective shard for both BF16 and float32 transfers.
     width = math.ceil(n / (size * 16)) * 16
