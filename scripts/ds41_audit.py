@@ -98,6 +98,26 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None):
     return prompts
 
 
+def audit_publications(log, reports):
+    """Require complete vLLM handovers interleaved with the two on-policy comparisons."""
+    entries = re.findall(r"FLASH (published|0diff|step_complete|PASS) (\{[^\n{}]*\})", log)
+    expected = []
+    # 966 model tensors minus two immutable host Engram tables.
+    for version in range(3):
+        expected.append(("published", dict(version=version, tensors=964, ranks=256)))
+        if version:
+            report = reports[version - 1]
+            check(report.get("engine") == "vllm" and report["version"] == version, "Wrong rollout engine or version")
+            check(report["tensors_per_rank"] == 964 and report["post_publish_bitdiff"] == 0,
+                  "Incomplete or stale vLLM publication")
+            expected.append(("step_complete", report))
+        if version < 2:
+            expected.append(("0diff", dict(version=version, tokens=reports[version]["tokens"], bitdiff=0, nonfinite=0)))
+    expected.append(("PASS", dict(engine="vllm", steps=2, world_size=256)))
+    check([(event, json.loads(raw)) for event, raw in entries] == expected, "Incomplete vLLM publication log")
+    print("PASS HP -> vLLM versions 0, 1, 2 on 256 ranks, 964 tensors/rank, both post-update BitDiff=0")
+
+
 def audit(folder, meta=None):
     inputs = None
     if meta is not None:
@@ -111,6 +131,11 @@ def audit(folder, meta=None):
         check((folder / f"rank-{rank}.ok").is_file(), f"Missing rank {rank}")
     reports = json.loads((folder / "steps.json").read_bytes())
     check(len(reports) == 2, "Expected exactly two updates")
+    spec = json.loads((folder / "probe.json").read_bytes())
+    if spec.get("vllm"):
+        audit_publications((folder / "runs/probe/node0.log").read_text(encoding="utf-8", errors="replace"), reports)
+    else:
+        check(all(r.get("engine") is None for r in reports), "Unexpected engine in shared HP run")
     first, second = [audit_step(folder, report, step, inputs=inputs) for step, report in enumerate(reports, 1)]
     check(first.isdisjoint(second), "Prompts repeated across updates")
     if inputs is not None:

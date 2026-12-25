@@ -19,10 +19,32 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
-from scripts.ds41_audit import audit_step, verify_response
+from scripts.ds41_audit import audit_publications, audit_step, verify_response
 
 
 class TestAudit(unittest.TestCase):
+    def test_publications(self):
+        reports = [dict(engine="vllm", version=i, tokens=800+i, tensors_per_rank=964, post_publish_bitdiff=0)
+                   for i in (1, 2)]
+        events = [
+            ("published", dict(version=0, tensors=964, ranks=256)),
+            ("0diff", dict(version=0, tokens=801, bitdiff=0, nonfinite=0)),
+            ("published", dict(version=1, tensors=964, ranks=256)),
+            ("step_complete", reports[0]),
+            ("0diff", dict(version=1, tokens=802, bitdiff=0, nonfinite=0)),
+            ("published", dict(version=2, tensors=964, ranks=256)),
+            ("step_complete", reports[1]),
+            ("PASS", dict(engine="vllm", steps=2, world_size=256)),
+        ]
+        lines = [f"FLASH {name} {json.dumps(data)}\n" for name, data in events]
+        audit_publications("".join(lines), reports)
+        for i in range(len(lines)):
+            with self.subTest(missing=i), self.assertRaises(ValueError):
+                audit_publications("".join(lines[:i] + lines[i+1:]), reports)
+        for key, value in (("engine", "shared"), ("tensors_per_rank", 963), ("post_publish_bitdiff", 1)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                audit_publications("".join(lines), [reports[0], dict(reports[1], **{key: value})])
+
     def test_reward(self):
         table = dict(question=["Find the sum"], answer=["#### 1250"])
         tokenizer = SimpleNamespace(encode=lambda text, **kw: SimpleNamespace(ids=[8, 10]),
