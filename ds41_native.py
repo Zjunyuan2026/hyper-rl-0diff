@@ -225,6 +225,7 @@ class NativeEngine(Engine):
         name = self.llm.apply_model(lambda m: type(m).__name__)
         if name != [cls.__name__]:
             raise RuntimeError(f"Wrong native implementation {name}")
+        self.implementation = name[0]
         self.version = 0
 
     def release(self):

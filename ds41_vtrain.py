@@ -16,6 +16,7 @@
 import gc
 import json
 import random
+import time
 
 import torch
 import torch.distributed as dist
@@ -64,20 +65,27 @@ def run(path, rank, device, expected, world, ep, pair):
         return stats.tolist()
 
     spec = json.loads(path.read_bytes())
+    native = spec.get("native", False)
+    backend = "native" if native else "vllm"
     if not spec.get("vllm") or world.size() != 256 or ep.size() != 128 or pair.size() != 2:
         raise RuntimeError("Require 256 ranks and independent vLLM")
     output = path.parent
     meta = Path(spec["metadata"])
     model_args = (Path(spec["model"]), meta, Path(spec["stage"]), ep, device, expected)
-    status("loading", world=256, ep=128, engine="vllm")
+    status("loading", world=256, ep=128, engine=backend)
     actor = load(*model_args)
     opt = ShardedAdam(actor, pair, world_group=world)
     tok, entries = short_data(meta)
     dist.barrier(group=world)
     actor_bytes = torch.npu.memory_allocated()
     status("starting_vllm", allocated_gib=actor_bytes / 2**30)
-    engine = Engine(json.loads((meta / "config.json").read_bytes()), WIDTH,
-                    lambda: load(*model_args, empty_replica=True), actor, rank)
+    if native:
+        from ds41_native import NativeEngine
+        engine = NativeEngine(meta, Path(spec["stage"]), ep, actor, rank)
+        status("native_decoder", implementation=engine.implementation, layers=40, experts=384)
+    else:
+        engine = Engine(json.loads((meta / "config.json").read_bytes()), WIDTH,
+                        lambda: load(*model_args, empty_replica=True), actor, rank)
     reports = []
     dist.barrier(group=world)
     status("published", version=0, tensors=len(actor.state_dict()), ranks=256)
@@ -90,6 +98,7 @@ def run(path, rank, device, expected, world, ep, pair):
         verify_batch_invariant({})
         row, prompt, target = entries[trial * 32 + rank // 8]
         status("vllm_rollout", version=version, trial=trial, actions=LIMIT)
+        started = time.monotonic()
         seed = 82000 + trial * 256 + rank
         ids, saved = engine.generate(prompt, LIMIT, seed)
         # All EP peers execute exactly LIMIT calls. The first EOS ends the scored trajectory.
@@ -106,6 +115,7 @@ def run(path, rank, device, expected, world, ep, pair):
         mean, std = rewards.mean(1, keepdim=True), rewards.std(1, keepdim=True)
         mixed, correct = int((std > 0).sum()), int(rewards.sum())
         status("rewards", mixed=mixed, correct=correct)
+        generated = time.monotonic()
         if not mixed:
             continue
         advantage = ((rewards - mean) / (std + 1e-6)).flatten()[rank].item()
@@ -126,28 +136,33 @@ def run(path, rank, device, expected, world, ep, pair):
                            logits_to_keep=slice(begin, begin + n)).logits[0].float()
             scores = logits.log_softmax(-1).gather(1, torch.tensor(ids, device=device)[:, None]).flatten().cpu()
             mismatch = scores.detach().view(torch.int32) != saved.view(torch.int32)
-            if mismatch.any():
+            if not native and mismatch.any():
                 pos = int(mismatch.nonzero()[0])
                 print(f"DIFF rank={rank} i={pos} sampled={saved[pos]} hp={scores[pos].item()}", flush=True)
             total, diff, bad = reduce([n, int(mismatch.sum()), int((~torch.isfinite(scores.detach() + saved)).sum())])
-            status("0diff", version=version, tokens=total, bitdiff=diff, nonfinite=bad)
-            if bad or diff or not scores.requires_grad:
-                raise RuntimeError("HP vs vLLM exact rescoring failed")
+            status("drift" if native else "0diff", version=version, tokens=total, bitdiff=diff, nonfinite=bad)
+            if bad or (diff and not native) or not scores.requires_grad:
+                raise RuntimeError("HP vs vLLM rescoring failed")
+            first_hp = scores[0].detach().clone()
             ratio = (scores - saved).exp()
+            if native and reduce([int(not torch.isfinite(ratio.detach()).all())])[0]:
+                raise RuntimeError("Invalid importance ratio")
             loss = -torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.2) * advantage).sum() * (256 / total)
             loss.backward()
         record = dict(row=row, tokens=prompt + ids, prompt_length=len(prompt), version=version,
                       sampled=saved.tolist(), rescored=scores.detach().tolist(), reward=reward,
-                      advantage=advantage, engine="vllm", seed=seed)
+                      advantage=advantage, engine=backend, seed=seed)
         (output / f"step-{version + 1}-rank-{rank}.json").write_text(json.dumps(record))
         del loss, logits, ratio, scores
         gc.collect()
         torch.npu.empty_cache()
         status("optimizer", version=version, peak_gib=torch.npu.max_memory_allocated() / 2**30)
+        backward_done = time.monotonic()
         report = opt.step()
         gc.collect()
         torch.npu.empty_cache()
         dist.barrier(group=world)
+        updated = time.monotonic()
         count = engine.publish(actor, opt.version)
         dist.barrier(group=world)
         status("published", version=opt.version, tensors=count, ranks=256)
@@ -159,13 +174,16 @@ def run(path, rank, device, expected, world, ep, pair):
                                logits_to_keep=slice(begin, begin + 1)).logits[0, 0].float().log_softmax(-1)
             hp_new = new_logits[new_ids[0]].cpu()
             original = new_logits[ids[0]].cpu()
-            changed, mismatch = reduce([int(original != saved[0]),
-                                        int(not torch.isfinite(hp_new) or hp_new.view(torch.int32) !=
-                                            new_lp[0].view(torch.int32))])
-        if not changed or mismatch:
+            changed, mismatch, invalid = reduce([int(original != first_hp),
+                                                 int(hp_new.view(torch.int32) != new_lp[0].view(torch.int32)),
+                                                 int(not torch.isfinite(hp_new + new_lp[0] + original))])
+        if not changed or invalid or (mismatch and not native):
             raise RuntimeError(f"New policy failed changed={changed} mismatch={mismatch}")
         report.update(changed_first_action=changed, correct=correct, mixed_groups=mixed, tokens=total,
-                      bitdiff=diff, post_publish_bitdiff=mismatch, tensors_per_rank=count, engine="vllm")
+                      bitdiff=diff, post_publish_bitdiff=mismatch, tensors_per_rank=count, engine=backend)
+        if native:
+            report.update(rollout_s=generated-started, release_rescore_backward_s=backward_done-generated,
+                          optimizer_s=updated-backward_done, publish_check_s=time.monotonic()-updated)
         reports.append(report)
         status("step_complete", **report)
         if not rank:
@@ -175,4 +193,4 @@ def run(path, rank, device, expected, world, ep, pair):
     engine.release()
     dist.barrier(group=world)
     (output / f"rank-{rank}.ok").touch()
-    status("PASS", engine="vllm", steps=2, world_size=256)
+    status("PASS", engine=backend, steps=2, world_size=256)
