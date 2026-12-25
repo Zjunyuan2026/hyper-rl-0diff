@@ -1,0 +1,40 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Check strict HP action accounting on a synthetic two-response group."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from scripts.ds41_audit import audit_step
+
+
+class TestAudit(unittest.TestCase):
+    def test_records(self):
+        report = dict(version=1, norm=1, changed_dense=1, changed_expert=1, changed_first_action=1,
+                      tokens=4, correct=1, mixed_groups=1, bitdiff=0, clip=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for rank in (0, 1):
+                record = dict(version=0, prompt_length=2, tokens=[0, 50, 26 + rank, 1], sampled=[-1, -0.0],
+                              rescored=[-1, -0.0], reward=rank, row=61, advantage=(rank - 0.5) / (0.5**0.5 + 1e-6))
+                path = folder / f"step-1-rank-{rank}.json"
+                path.write_text(json.dumps(record), encoding="utf-8")
+            self.assertEqual(audit_step(folder, report, 1, 2, 2), {61})
+            for change in (dict(rescored=[-1, 0.0]), dict(sampled=[-1]), dict(advantage=0),
+                           dict(version=1), dict(tokens=[0, 51, 27, 1]), dict(rescored=[-1.00000012, -0.0])):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    path.write_text(json.dumps({**record, **change}), encoding="utf-8")
+                    audit_step(folder, report, 1, 2, 2)
