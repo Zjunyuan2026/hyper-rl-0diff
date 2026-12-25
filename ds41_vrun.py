@@ -20,6 +20,14 @@ import sys
 import tempfile
 
 
+def configure_native_opp():
+    """Register paged kernels before CANN initialization, after HP's training operators."""
+    vendor = "/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
+    paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(":")
+    if vendor not in paths:
+        os.environ["ASCEND_CUSTOM_OPP_PATH"] = ":".join(filter(None, [*paths, vendor]))
+
+
 def initialize():
     rank, local, size = (int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
     host, port = os.environ["MASTER_ADDR"], int(os.environ["MASTER_PORT"]) + 7
@@ -125,6 +133,8 @@ if __name__ == "__main__":
     if len(sys.argv) == 1:
         probe(*initialize())
     else:
+        if json.loads(Path(sys.argv[1]).read_bytes()).get("native"):
+            configure_native_opp()
         topology = initialize()
         from ds41_vtrain import run
         run(Path(sys.argv[1]), *topology)

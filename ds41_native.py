@@ -20,7 +20,9 @@ import tempfile
 
 if __name__ == "__main__":
     import os
+    from ds41_vrun import configure_native_opp
     os.environ["ASCEND_RT_VISIBLE_DEVICES"] = os.environ["LOCAL_RANK"]
+    configure_native_opp()
 
 import torch
 from torch import nn
@@ -138,6 +140,15 @@ def sources(actor: nn.Module) -> dict:
     return result
 
 
+def native_layout(key, value, target):
+    """vLLM packs the TP1 output projection once, after initial load."""
+    if key.endswith(".self_attn.wo_a.weight") and target.ndim == 3:
+        groups, inputs, outputs = target.shape
+        if tuple(value.shape) == (groups * outputs, inputs):
+            return value.view(groups, outputs, inputs).transpose(1, 2)
+    return value
+
+
 @torch.no_grad()
 def transfer(model: nn.Module, actor: nn.Module, version: int) -> int:
     """Republish into the original native parameters and check every copied slice."""
@@ -148,11 +159,11 @@ def transfer(model: nn.Module, actor: nn.Module, version: int) -> int:
         raise RuntimeError(f"Native schema: extra={sorted(expected-set(src))[:7]} missing={sorted(set(src)-expected)[:7]}")
     for key, param in dest.items():
         value = src[key.removesuffix("_fp32")]
-        chunks = value if isinstance(value, tuple) else (value,)
-        shape = (sum(x.size(0) for x in chunks), *chunks[0].shape[1:]) if len(chunks) > 1 else chunks[0].shape
         if not param.numel():
             dtype, wanted = model._flash_shapes[key]
-            param.data = torch.empty(wanted, dtype=dtype, device=chunks[0].device)
+            param.data = torch.empty(wanted, dtype=dtype, device=param.device)
+        chunks = value if isinstance(value, tuple) else (native_layout(key, value, param),)
+        shape = (sum(x.size(0) for x in chunks), *chunks[0].shape[1:]) if len(chunks) > 1 else chunks[0].shape
         if tuple(param.shape) != tuple(shape):
             raise RuntimeError(f"Native shape {key}: {param.shape} vs {shape}")
         for x, y in zip(chunks, param.chunk(len(chunks), dim=0) if len(chunks) > 1 else (param,)):
@@ -287,11 +298,24 @@ def probe(meta: Path) -> None:
     with torch.no_grad():
         for p in actor.parameters():
             p.zero_()
+        # Distinguish a group-wise transpose from a reshape even with synthetic weights.
+        projection = actor.model.layers[0].self_attn.o_a_proj.weight
+        projection[1025, 7] = 1
     engine = NativeEngine(meta, None, None, actor, rank)
+    def marker(model):
+        weight = model.model.layers[0].self_attn.wo_a.weight
+        return weight[1, 7, 1].item()
+
+    if engine.llm.apply_model(marker) != [1.0]:
+        raise RuntimeError("Unexpected native wo_a packing")
     ids, lp = engine.generate([0, 99, 233, 45, 123], 2, 41)
     print("NATIVE LAYOUT ONLY", ids, lp, flush=True)
     engine.release()
+    with torch.no_grad():
+        projection[1025, 7] = 2
     engine.publish(actor, 1)
+    if engine.llm.apply_model(marker) != [2.0]:
+        raise RuntimeError("Stale native wo_a after publication")
     engine.generate([0, 42, 101], 2, 42)
     print("PASS native layout only", flush=True)
 
