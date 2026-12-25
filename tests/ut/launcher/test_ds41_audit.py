@@ -23,6 +23,24 @@ from scripts.ds41_audit import audit_publications, audit_step, verify_response
 
 
 class TestAudit(unittest.TestCase):
+    def test_native_requires_provenance(self):
+        reports = [dict(engine="native", version=i, tokens=800+i, tensors_per_rank=964, bitdiff=i,
+                        post_publish_bitdiff=42) for i in (1, 2)]
+        events = [("native_decoder", dict(implementation="AscendDeepseekV41LLMForCausalLM", layers=40, experts=384)),
+                  ("published", dict(version=0, tensors=964, ranks=256))]
+        for step in (1, 2):
+            events.extend([("drift", dict(version=step-1, tokens=800+step, bitdiff=step, nonfinite=0)),
+                           ("published", dict(version=step, tensors=964, ranks=256)),
+                           ("step_complete", reports[step-1])])
+        events.append(("PASS", dict(engine="native", steps=2, world_size=256)))
+        log = "".join(f"FLASH {key} {json.dumps(value)}\n" for key, value in events)
+        audit_publications(log, reports, native=True)
+        for bad in ("FlashWorker", "DeepseekV41Model"):
+            with self.assertRaises(ValueError):
+                audit_publications(log.replace("AscendDeepseekV41LLMForCausalLM", bad), reports, native=True)
+        with self.assertRaises(ValueError):
+            audit_publications(log, reports)
+
     def test_publications(self):
         reports = [dict(engine="vllm", version=i, tokens=800+i, tensors_per_rank=964, post_publish_bitdiff=0)
                    for i in (1, 2)]

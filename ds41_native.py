@@ -18,6 +18,10 @@ import json
 from pathlib import Path
 import tempfile
 
+if __name__ == "__main__":
+    import os
+    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = os.environ["LOCAL_RANK"]
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -245,6 +249,7 @@ class NativeEngine(Engine):
 def probe(meta: Path) -> None:
     """Exercise native layout on a single Die. Synthetic values never enter the real job."""
     from ds41_vrun import initialize
+    rank, device, *_ = initialize()
     from ds41_model import skeleton
     from ds41_experts import shard_experts
 
@@ -253,7 +258,6 @@ def probe(meta: Path) -> None:
             return 128
 
     from unittest.mock import patch
-    rank, device, *_ = initialize()
     actor = skeleton(meta, meta / "engram_released.json")
     for layer in actor.model.layers:
         if hasattr(layer, "engram"):

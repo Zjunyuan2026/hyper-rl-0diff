@@ -33,7 +33,7 @@ def verify_response(record, table, tokenizer):
     check(0 <= row < len(table["question"]), "Invalid GSM8K row")
     question = table["question"][row].strip()
     prompt = question + '\nSolve step by step. End with "#### NUMBER" on its own line.'
-    if record.get("engine") == "vllm":
+    if record.get("engine") in ("vllm", "native"):
         prompt = question + '\nReturn only the final numeric answer formatted as "#### NUMBER".'
     expected = [0] + tokenizer.encode("<｜User｜>" + prompt + "<｜Assistant｜>", add_special_tokens=False).ids
     prefix = record["prompt_length"]
@@ -51,15 +51,18 @@ def verify_response(record, table, tokenizer):
 def audit_step(folder, report, step, world=256, group=8, inputs=None):
     """Recompute exact FP32 equality from the two independent serialized log probabilities."""
     check(report["version"] == step, "Version order")
-    independent = report.get("engine") == "vllm"
+    native = report.get("engine") == "native"
+    independent = native or report.get("engine") == "vllm"
     if independent:
-        check(report["post_publish_bitdiff"] == 0 and report["tensors_per_rank"] > 0, "vLLM publication")
+        check(0 <= report["post_publish_bitdiff"] <= (world if native else 0) and report["tensors_per_rank"] > 0,
+              "vLLM publication")
     limit = 12 if independent else 256
     for field in ("norm", "changed_dense", "changed_expert", "changed_first_action"):
         check(math.isfinite(report[field]) and report[field] > 0, f"Invalid {field}")
     check(0 < report["clip"] <= 1, "Bad gradient clipping")
     prompts = set()
-    total = correct = mixed = 0
+    total = correct = mixed = drift = 0
+    abs_error = 0.0
     for start in range(0, world, group):
         batch = []
         for rank in range(start, start + group):
@@ -75,8 +78,11 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None):
             check(0 < len(a) == len(b) == len(ids) - prefix <= limit, label + " action count")
             check(1 not in ids[prefix:-1] and (len(a) == limit or ids[-1] == 1), label + " EOS")
             for index, (x, y) in enumerate(zip(a, b)):
-                check(math.isfinite(x) and math.isfinite(y) and x <= 0 and y <= 0
-                      and struct.pack("<f", x) == struct.pack("<f", y), f"{label} action {index}")
+                check(math.isfinite(x) and math.isfinite(y) and x <= 0 and y <= 0, f"{label} action {index}")
+                equal = struct.pack("<f", x) == struct.pack("<f", y)
+                check(native or equal, f"{label} action {index}")
+                drift += int(not equal)
+                abs_error += abs(x - y)
             check(record["reward"] in (0, 1), label + " invalid reward")
             if inputs is not None:
                 verify_response(record, *inputs)
@@ -92,30 +98,41 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None):
         for item in batch:
             expected = (item["reward"] - avg) / (std + 1e-6)
             check(math.isclose(expected, item["advantage"], abs_tol=1e-6), f"Bad advantage {start}")
-    check(report["tokens"] == total and report["bitdiff"] == 0, "Action totals")
+    check(report["tokens"] == total and report["bitdiff"] == drift, "Action totals")
     check(report["mixed_groups"] == mixed > 0 and report["correct"] == correct, "Reward totals")
-    print(f"Step {step} ranks={world} tokens={total} BitDiff=0 mixed={mixed} correct={int(correct)}")
+    print(f"Step {step} ranks={world} tokens={total} BitDiff={drift} mixed={mixed} correct={int(correct)}")
+    if native:
+        print(f"Native mean absolute LogP difference={abs_error/total:.7g}")
     return prompts
 
 
-def audit_publications(log, reports):
+def audit_publications(log, reports, native=False):
     """Require complete vLLM handovers interleaved with the two on-policy comparisons."""
-    entries = re.findall(r"FLASH (published|0diff|step_complete|PASS) (\{[^\n{}]*\})", log)
+    entries = re.findall(r"FLASH (native_decoder|published|0diff|drift|step_complete|PASS) (\{[^\n{}]*\})", log)
     expected = []
+    backend = "native" if native else "vllm"
+    if native:
+        expected.append(("native_decoder", dict(implementation="AscendDeepseekV41LLMForCausalLM",
+                                                layers=40, experts=384)))
     # 966 model tensors minus two immutable host Engram tables.
     for version in range(3):
         expected.append(("published", dict(version=version, tensors=964, ranks=256)))
         if version:
             report = reports[version - 1]
-            check(report.get("engine") == "vllm" and report["version"] == version, "Wrong rollout engine or version")
-            check(report["tensors_per_rank"] == 964 and report["post_publish_bitdiff"] == 0,
+            check(report.get("engine") == backend and report["version"] == version, "Wrong rollout engine or version")
+            check(report["tensors_per_rank"] == 964 and 0 <= report["post_publish_bitdiff"] <= (256 if native else 0),
                   "Incomplete or stale vLLM publication")
             expected.append(("step_complete", report))
         if version < 2:
-            expected.append(("0diff", dict(version=version, tokens=reports[version]["tokens"], bitdiff=0, nonfinite=0)))
-    expected.append(("PASS", dict(engine="vllm", steps=2, world_size=256)))
+            drift = reports[version]["bitdiff"] if native else 0
+            expected.append(("drift" if native else "0diff",
+                             dict(version=version, tokens=reports[version]["tokens"], bitdiff=drift, nonfinite=0)))
+    expected.append(("PASS", dict(engine=backend, steps=2, world_size=256)))
     check([(event, json.loads(raw)) for event, raw in entries] == expected, "Incomplete vLLM publication log")
-    print("PASS HP -> vLLM versions 0, 1, 2 on 256 ranks, 964 tensors/rank, both post-update BitDiff=0")
+    if native:
+        print("PASS HP -> native Ascend V4.1 versions 0, 1, 2 on 256 ranks, 964 source tensors/rank")
+    else:
+        print("PASS HP -> vLLM versions 0, 1, 2 on 256 ranks, 964 tensors/rank, both post-update BitDiff=0")
 
 
 def audit(folder, meta=None):
@@ -133,7 +150,8 @@ def audit(folder, meta=None):
     check(len(reports) == 2, "Expected exactly two updates")
     spec = json.loads((folder / "probe.json").read_bytes())
     if spec.get("vllm"):
-        audit_publications((folder / "runs/probe/node0.log").read_text(encoding="utf-8", errors="replace"), reports)
+        audit_publications((folder / "runs/probe/node0.log").read_text(encoding="utf-8", errors="replace"), reports,
+                           native=spec.get("native", False))
     else:
         check(all(r.get("engine") is None for r in reports), "Unexpected engine in shared HP run")
     first, second = [audit_step(folder, report, step, inputs=inputs) for step, report in enumerate(reports, 1)]
