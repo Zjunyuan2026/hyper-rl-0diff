@@ -195,8 +195,9 @@ def install(meta, stage, group, actor):
     def load_weights(model, weights):
         if [key for key, _ in weights] != ["manifest"] or len(model.model.layers) != 40:
             raise RuntimeError("Invalid native bootstrap")
-        for i in (1, 14):
-            model.model.layers[i].engram = native.AscendEngram(model.config, None, f"model.layers.{i}.engram")
+        with torch.device(next(model.parameters()).device):
+            for i in (1, 14):
+                model.model.layers[i].engram = native.AscendEngram(model.config, None, f"model.layers.{i}.engram")
         model.model.register_forward_pre_hook(with_rows, with_kwargs=True)
         transfer(model, actor, 0)
         print("Native tensors initialized", type(model).__name__, len(list(model.parameters())), flush=True)
@@ -207,6 +208,18 @@ def install(meta, stage, group, actor):
     return cls
 
 
+def native_config(flat: dict) -> dict:
+    """Feed the vendor config constructor its text fields before Transformers normalizes RoPE."""
+    text = dict(flat)
+    root = {k: text.pop(k) for k in ("model_type", "architectures", "dtype", "transformers_version",
+                                     "bos_token_id", "eos_token_id", "pad_token_id", "image_token_id") if k in text}
+    if (text["num_hidden_layers"], text["n_routed_experts"], text["engram_layer_ids"]) != (40, 384, [1, 14]):
+        raise ValueError("Expected the full Miles text model")
+    text.setdefault("num_hash_layers", 0)
+    text.setdefault("expert_dtype", "bf16")
+    return dict(root, text_config=text, vision_config={})
+
+
 class NativeEngine(Engine):
     def __init__(self, meta, stage, group, actor, rank):
         from safetensors.torch import save_file
@@ -214,8 +227,7 @@ class NativeEngine(Engine):
 
         self.tmp = tempfile.TemporaryDirectory()
         folder = Path(self.tmp.name)
-        cfg = json.loads((meta / "config.json").read_bytes())
-        cfg.update(num_hash_layers=0, vision_n_layers=0, num_nextn_predict_layers=0)
+        cfg = native_config(json.loads((meta / "config.json").read_bytes()))
         (folder / "config.json").write_text(json.dumps(cfg))
         for name in ("tokenizer.json", "tokenizer_config.json"):
             (folder / name).symlink_to((meta / name).resolve())
@@ -224,6 +236,7 @@ class NativeEngine(Engine):
         self.llm = LLM(model=str(folder), skip_tokenizer_init=True, dtype="bfloat16", enforce_eager=True,
                        max_model_len=256, tensor_parallel_size=1, max_num_seqs=1, block_size=128,
                        max_num_batched_tokens=256, enable_prefix_caching=False, enable_chunked_prefill=False,
+                       additional_config={"weight_nz_mode": 0},
                        gpu_memory_utilization=0.48, kv_cache_memory_bytes=512 * 1024**2,
                        async_scheduling=False, seed=4800 + rank, logprobs_mode="raw_logprobs")
         name = self.llm.apply_model(lambda m: type(m).__name__)
