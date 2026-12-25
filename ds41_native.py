@@ -1,0 +1,277 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Native Ascend V4.1 paged decoder with explicit TP1 expert exchange and host row access."""
+import gc
+import json
+from pathlib import Path
+import tempfile
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from ds41_vengine import Engine
+
+
+class LocalExperts(nn.Module):
+    """Only the routed experts are sharded outside vLLM's singleton default group."""
+
+    is_internal_router = True
+
+    def __init__(self, group, **options):
+        super().__init__()
+        self.group = group
+        if (options["num_experts"], options["top_k"], options["scoring_func"]) != (384, 6, "sqrtsoftplus"):
+            raise ValueError("Unexpected Flash routing policy")
+        if options["shared_experts"] is None or options["hash_indices_table"] is not None:
+            raise ValueError("Expected separate shared experts and score routing")
+        self.limit = options["swiglu_limit"]
+        self.scale = options["routed_scaling_factor"]
+        # Avoid registering the native gate and shared MLP twice.
+        self.refs = (options["gate"], options["shared_experts"])
+        self.gate_up_proj = nn.Parameter(torch.empty(3, 4608, 5120, dtype=torch.bfloat16), requires_grad=False)
+        self.down_proj = nn.Parameter(torch.empty(3, 5120, 2304, dtype=torch.bfloat16), requires_grad=False)
+
+    def compute(self, x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        out = []
+        for i, part in enumerate(x.split(counts.tolist())):
+            gate, up = F.linear(part, self.gate_up_proj[i]).chunk(2, -1)
+            value = F.silu(gate.clamp(max=self.limit)) * up.clamp(-self.limit, self.limit)
+            out.append(F.linear(value, self.down_proj[i]))
+        return torch.cat(out)
+
+    def forward(self, hidden_states, router_logits, input_ids=None):
+        from ds41_experts import route
+
+        gate, shared = self.refs
+        shared_out = shared(hidden_states)
+        if self.group is None:
+            return shared_out
+        score = F.softplus(F.linear(router_logits.float(), gate.weight.float())).sqrt()
+        ids = (score + gate.e_score_correction_bias).topk(6, dim=-1).indices
+        w = score.gather(1, ids)
+        w = w / w.sum(-1, keepdim=True)
+        y = route(hidden_states, ids, 3, self.group, self.compute)
+        return (shared_out.float() + self.scale * (y.float() * w[..., None]).sum(1)).to(hidden_states.dtype)
+
+
+class Rows:
+    """One active request per worker. Keep the three preceding ids across paged decode."""
+
+    def __init__(self, meta, stage):
+        import numpy as np
+        from ds41_storage import FrozenRows
+
+        assets = json.loads((meta / "engram_released.json").read_bytes())
+        self.ids = []
+        self.table = {}
+        self.mapping = np.asarray(assets["token_map"], dtype=np.int64)
+        self.pad = assets["pad_token_id"]
+        for i, layer in enumerate(assets["layer_ids"]):
+            primes = np.array(assets["primes"][i], dtype=np.int64).reshape(3, 8)
+            offsets = (primes.cumsum().reshape(3, 8) - primes)
+            mult = np.array(assets["multipliers"][i], dtype=np.int64)
+            reader = FrozenRows(stage, f"layers.{layer}.engram.embed.weight", int(primes.sum())) if stage else None
+            self.table[layer] = (primes, offsets, mult, reader)
+
+    def prepare(self, input_ids, positions, *args, **kwargs):
+        import numpy as np
+
+        n = input_ids.numel()
+        device = input_ids.device
+        start = int(positions.flatten()[0])
+        if start == 0:
+            self.ids = []
+        tokens = self.ids[:start] + input_ids.flatten().tolist()
+        self.ids = tokens
+        recent = self.mapping[[self.pad] * 3 + tokens[-n-3:]]
+        history = np.stack([recent[-n-k:len(recent)-k] for k in range(4)], -1)
+        result = {}
+        for layer, (primes, offsets, mult, reader) in self.table.items():
+            if reader is None:
+                result[layer] = torch.zeros(n, 6144, device=device, dtype=torch.bfloat16)
+            else:
+                hashes = np.bitwise_xor.accumulate(history * mult, axis=1)[:, 1:, None]
+                rows = (hashes % primes + offsets).reshape(n, 24)
+                result[layer] = reader(torch.from_numpy(rows)).reshape(n, 6144).to(device)
+        return result, torch.ones(n, device=device, dtype=torch.bool)
+
+def sources(actor: nn.Module) -> dict:
+    """Map dense projections and merge shared MLP gate/up for TP1."""
+    from hyper_rl.workers.engine.model import ModelRegistration, resolve_vllm_model
+
+    config = ModelRegistration("deepseek_v41", "deepseek_v41", "", "", "DeepseekV41ForCausalLM",
+                               "deepseek_v41", "deepseek_v41", False)
+    mapping = resolve_vllm_model(config, "native")
+    state = actor.state_dict()
+    result = {}
+    for name, val in state.items():
+        key = mapping.actor_weight_name(name)
+        if name.endswith(".shared_experts.up_proj.weight"):
+            continue
+        if name.endswith(".shared_experts.gate_proj.weight"):
+            key = key.replace(".gate_proj.", ".gate_up_proj.")
+            val = (val, state[name.replace(".gate_proj.", ".up_proj.")])
+        if key.endswith(".mlp.gate.bias"):
+            key = key[:-4] + "e_score_correction_bias"
+        if key in result:
+            raise RuntimeError("Duplicate native target " + key)
+        result[key] = val
+    if len(state) != 964 or len(result) != 924:
+        raise RuntimeError(f"Incomplete native coverage {len(state)} {len(result)}")
+    return result
+
+
+@torch.no_grad()
+def transfer(model: nn.Module, actor: nn.Module, version: int) -> int:
+    """Republish into the original native parameters and check every copied slice."""
+    dest = dict(model.named_parameters())
+    src = sources(actor)
+    expected = {key.removesuffix("_fp32") for key in dest}
+    if expected != set(src):
+        raise RuntimeError(f"Native schema: extra={sorted(expected-set(src))[:7]} missing={sorted(set(src)-expected)[:7]}")
+    for key, param in dest.items():
+        value = src[key.removesuffix("_fp32")]
+        chunks = value if isinstance(value, tuple) else (value,)
+        shape = (sum(x.size(0) for x in chunks), *chunks[0].shape[1:]) if len(chunks) > 1 else chunks[0].shape
+        if not param.numel():
+            dtype, wanted = model._flash_shapes[key]
+            param.data = torch.empty(wanted, dtype=dtype, device=chunks[0].device)
+        if tuple(param.shape) != tuple(shape):
+            raise RuntimeError(f"Native shape {key}: {param.shape} vs {shape}")
+        for x, y in zip(chunks, param.chunk(len(chunks), dim=0) if len(chunks) > 1 else (param,)):
+            if x.data_ptr() == y.data_ptr():
+                raise RuntimeError("Aliased training weight " + key)
+            y.copy_(x)
+            for a, b in zip(x.reshape(-1).split(8388608), y.reshape(-1).split(8388608)):
+                if not torch.equal(a.to(b.dtype), b):
+                    raise RuntimeError("Publication mismatch " + key)
+    model._flash_version = version
+    return 964
+
+
+@torch.no_grad()
+def release_weights(model: nn.Module) -> int:
+    model._flash_shapes = {}
+    for name, param in model.named_parameters():
+        model._flash_shapes[name] = (param.dtype, param.shape)
+        param.data = param.new_empty(0)
+    return model._flash_version
+
+
+def install(meta, stage, group, actor):
+    """Use the vendor decoder and attention unchanged, with shard-aware loading and lookup."""
+    from vllm import ModelRegistry
+    from vllm_ascend.models.deepseek_v41 import model as native
+
+    rows = Rows(meta, stage)
+    native.FusedMoEFactory = lambda **options: LocalExperts(group, **options)
+    # Suppress private multi-hundred-GiB table allocation. The gate remains a native AscendEngram.
+    native._engram_enabled_for_runtime = lambda *args: False
+    cls = native.AscendDeepseekV41LLMForCausalLM
+
+    def with_rows(module, args, kwargs):
+        ids, positions = args[:2]
+        lookup, mask = rows.prepare(ids, positions)
+        kwargs.update(engram_lookups=lookup, engram_mask=mask, engram_pending=None)
+        return args, kwargs
+
+    def load_weights(model, weights):
+        if [key for key, _ in weights] != ["manifest"] or len(model.model.layers) != 40:
+            raise RuntimeError("Invalid native bootstrap")
+        for i in (1, 14):
+            model.model.layers[i].engram = native.AscendEngram(model.config, None, f"model.layers.{i}.engram")
+        model.model.register_forward_pre_hook(with_rows, with_kwargs=True)
+        transfer(model, actor, 0)
+        print("Native tensors initialized", type(model).__name__, len(list(model.parameters())), flush=True)
+        return set(dict(model.named_parameters()))
+
+    cls.load_weights = load_weights
+    ModelRegistry.register_model("DeepseekV41ForCausalLM", cls)
+    return cls
+
+
+class NativeEngine(Engine):
+    def __init__(self, meta, stage, group, actor, rank):
+        from safetensors.torch import save_file
+        from vllm import LLM
+
+        self.tmp = tempfile.TemporaryDirectory()
+        folder = Path(self.tmp.name)
+        cfg = json.loads((meta / "config.json").read_bytes())
+        cfg.update(num_hash_layers=0, vision_n_layers=0, num_nextn_predict_layers=0)
+        (folder / "config.json").write_text(json.dumps(cfg))
+        for name in ("tokenizer.json", "tokenizer_config.json"):
+            (folder / name).symlink_to((meta / name).resolve())
+        save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
+        cls = install(meta, stage, group, actor)
+        self.llm = LLM(model=str(folder), skip_tokenizer_init=True, dtype="bfloat16", enforce_eager=True,
+                       max_model_len=256, tensor_parallel_size=1, max_num_seqs=1, block_size=128,
+                       max_num_batched_tokens=256, enable_prefix_caching=False, enable_chunked_prefill=False,
+                       gpu_memory_utilization=0.48, kv_cache_memory_bytes=512 * 1024**2,
+                       async_scheduling=False, seed=4800 + rank, logprobs_mode="raw_logprobs")
+        name = self.llm.apply_model(lambda m: type(m).__name__)
+        if name != [cls.__name__]:
+            raise RuntimeError(f"Wrong native implementation {name}")
+        self.version = 0
+
+    def release(self):
+        torch.npu.synchronize()
+        if self.llm.apply_model(release_weights) != [self.version]:
+            raise RuntimeError("Native release failed")
+        gc.collect()
+        torch.npu.empty_cache()
+
+    def publish(self, actor, version):
+        if version != self.version + 1 or self.llm.apply_model(lambda m: transfer(m, actor, version)) != [964]:
+            raise RuntimeError("Invalid native publication")
+        self.version = version
+        return 964
+
+
+def probe(meta: Path) -> None:
+    """Exercise native layout on a single Die. Synthetic values never enter the real job."""
+    from ds41_vrun import initialize
+    from ds41_model import skeleton
+    from ds41_experts import shard_experts
+
+    class TestGroup:
+        def size(self):
+            return 128
+
+    from unittest.mock import patch
+    rank, device, *_ = initialize()
+    actor = skeleton(meta, meta / "engram_released.json")
+    for layer in actor.model.layers:
+        if hasattr(layer, "engram"):
+            del layer.engram.embed
+    with patch("torch.distributed.get_world_size", return_value=128):
+        shard_experts(actor, TestGroup())
+    actor.to_empty(device=device)
+    with torch.no_grad():
+        for p in actor.parameters():
+            p.zero_()
+    engine = NativeEngine(meta, None, None, actor, rank)
+    ids, lp = engine.generate([0, 99, 233, 45, 123], 2, 41)
+    print("NATIVE LAYOUT ONLY", ids, lp, flush=True)
+    engine.release()
+    engine.publish(actor, 1)
+    engine.generate([0, 42, 101], 2, 42)
+    print("PASS native layout only", flush=True)
+
+
+if __name__ == "__main__":
+    import sys
+    probe(Path(sys.argv[1]))

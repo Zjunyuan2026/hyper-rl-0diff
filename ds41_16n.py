@@ -195,8 +195,12 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
         if (directory / "pass").exists():
             if training:
                 reports = json.loads((directory / "steps.json").read_bytes())
+                native = json.loads((directory / "probe.json").read_bytes()).get("native", False)
                 if ([r["version"] for r in reports] != [1, 2] or
-                        not all(r["bitdiff"] == 0 and r["tokens"] > 0 and r["norm"] > 0 for r in reports)):
+                        not all(r["tokens"] > 0 and r["norm"] > 0 and (
+                            r.get("engine") == "native" and r["tensors_per_rank"] == 964 and
+                            r["changed_dense"] > 0 and r["changed_expert"] > 0 and r["mixed_groups"] > 0
+                            if native else r["bitdiff"] == 0) for r in reports)):
                     sys.exit("Invalid training reports")
                 print("PASS HP two-step GRPO", reports, flush=True)
             print("PASS 16 nodes / 256 ranks", flush=True)
@@ -267,6 +271,7 @@ def main():
                         nargs="?", default="render")
     parser.add_argument("--meta", type=Path)
     parser.add_argument("--vllm", action="store_true", help="Independent vLLM, rank-local publication, short responses")
+    parser.add_argument("--native", action="store_true", help="Native Ascend V4.1 forward, measure logprob drift")
     parser.add_argument("--minutes", type=int, default=70)
     parser.add_argument("--zone")
     parser.add_argument("--extra-path", default="")
@@ -275,6 +280,8 @@ def main():
     parser.add_argument("--data", type=Path, help="Mount the GSM8K Parquet directory for input checks")
     args = parser.parse_args()
     training = args.action in ("train", "train-check")
+    if args.native and (not training or args.vllm):
+        parser.error("--native requires train or train-check and excludes --vllm")
     if args.vllm and not training:
         parser.error("--vllm requires train or train-check")
     if training and (not args.model or not args.meta or not 5 <= args.minutes <= 110):
@@ -298,6 +305,9 @@ def main():
     if args.vllm:
         config["vllm"] = True
         print("Independent vLLM TP1, EP128, two short-answer updates", flush=True)
+    if args.native:
+        config.update(native=True, vllm=True)
+        print("Native Ascend V4.1 TP1 with EP128 adapter, two short-answer updates", flush=True)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     if training:
         (directory / "ds41_entry.py").write_bytes((ROOT / "ds41_entry.py").read_bytes())
@@ -311,6 +321,8 @@ def main():
         mounts(directory / "job.json", {"model": args.model, "data": args.data, "artifacts": ROOT / ".validation"})
         if training:
             engine = "HP + independent vLLM" if args.vllm else "shared HP"
+            if args.native:
+                engine = "HP + native vLLM-Ascend"
             print(f"Two GRPO updates, 256 ranks, {engine}")
         else:
             print("Master + 15 workers. HCCL check only.")

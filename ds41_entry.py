@@ -23,6 +23,8 @@ if __name__ == "__main__":
     spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     root = spec["root"]
     entry = "ds41_vrun.py" if spec.get("vllm") else "ds41_train.py"
+    if spec.get("native"):
+        entry = "ds41_native_train.py"
     os.environ["PROJECT_ROOT"] = root
     os.environ["DS41_ARTIFACTS"] = str(Path(root) / ".validation")
     os.execv("/bin/bash", ["bash", "-c", 'cd "$PROJECT_ROOT" && source scripts/ds41_hp_env.sh && exec "$@"',
