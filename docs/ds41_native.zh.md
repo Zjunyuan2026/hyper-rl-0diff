@@ -1,0 +1,36 @@
+# Miles 原生 vLLM-Ascend 两步 GRPO 验证
+
+这是实验入口。与 [0diff 基线](ds41_16n_0diff.zh.md) 共用同一份 Miles 权重、元数据、训练算子包和 16 机模板。原生模式允许有限的训练与推理 LogP 数值差异，按 FP32 位模式统计差异，并记录每步耗时。它保留真值判奖和权重发布校验。不要沿用历史任务的 PASS 作为当前任务的结果。
+
+## 模型与分片
+
+- 每台 16 个 Die。每个 Die 上 HP 训练分片与独立 vLLM 推理分片交替工作。vLLM 使用 TP1 和原生 `AscendDeepseekV41LLMForCausalLM` 的前向、分页注意力和增量解码。该入口对原生引擎做了适配，用进程内的权重加载器、跨机 EP 分发和只读主机查表。没有使用原生 FusedMoE 的分布式调度。
+- 每个 EP128 组横跨 8 台，每层每个 rank 容纳 3 个路由专家，共两组。40 层和每层 384 个专家都参与路由。梯度更新同时覆盖稠密参数和被选中的路由专家。原始路由偏置与两张 Engram 表冻结，Engram 的投影可训练。
+- 每个 Pod 的 `/dev/shm/<任务名>` 保存压缩权重和 scale，按需读取第 1、14 层的行并解码成 BF16。只读表通过节点内共享内存复用。两侧各自持有可变参数。训练的 FP32 主权重和 AdamW 状态在 CPU，训练过程也会把较大的激活卸载到 CPU。
+- 短回答每步 32 道训练题，每题 8 条回答，最多 12 个新 token，EOS 后的填充不参与训练。每组回报完全相同则该组优势为零。全批无混合回报时换题，最多尝试四批。采样前的版本必须等于优化器版本。
+
+## 复跑与验证
+
+先按基线文档准备模板、元数据和模型，使用包含 `--native` 的代码版本。在管理机仓库根目录设置 `TEMPLATE`、`ZONE`、`MODEL`、`DATA` 和 `META`。下列时间限制只是资源保护上限。
+
+```bash
+args=(--native --template "$TEMPLATE" --zone "$ZONE" --model "$MODEL" --data "$DATA" --meta "$META" --minutes 30)
+sudo -v && python -u ds41_16n.py train-check "${args[@]}"
+```
+
+确认目标区域、输入挂载和命名空间正确。实际提交会占用 16 个节点，保持提交终端运行直至自动回收。
+
+```bash
+sudo -v && python -u ds41_16n.py train "${args[@]}"
+```
+
+将 `D` 设为本次命令打印的结果目录。使用同时安装了 PyArrow 和 tokenizers 的环境执行完整检查。
+
+```bash
+python -B scripts/ds41_audit.py "$D" --meta "$META"
+cat "$D/steps.json"
+```
+
+检查原生模型类、初始版本 0、更新后版本 1 和 2、各 rank 的完成标记和 512 条回答。审计应显示 64 道不同原题、512 个复算奖励，以及两步各自的 LogP 差异。检查 `changed_dense`、`changed_expert`、`changed_first_action` 和 `mixed_groups` 均大于零。模型参数更新仅保留到进程退出，结果目录不含续训检查点。
+
+`rollout_s` 包含采样和判奖，`release_rescore_backward_s` 含回收推理权重、重算、反向和记录落盘，`optimizer_s` 包含分片归约、CPU 更新和权重聚合，`publish_check_s` 包含重新发布和首个动作检查。计时取 rank 0 经过同步点的墙钟时间，不能据此单独认定 CPU 卸载是瓶颈。

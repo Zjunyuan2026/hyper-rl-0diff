@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 import torch
 
-from ds41_native import Rows, release_weights, transfer
+from ds41_native import Rows, native_config, release_weights, transfer
 
 
 class _Lookup:
@@ -35,6 +35,18 @@ class _Lookup:
 
 class TestNative(unittest.TestCase):
     """Verify the lookup history and the weight lifetime separately from NPU generation."""
+
+    def test_miles_config(self):
+        flat = dict(model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"], dtype="bfloat16",
+                    rope_scaling={"factor": 16, "rope_type": "yarn"}, max_position_embeddings=1048576,
+                    num_hidden_layers=40, n_routed_experts=384, engram_layer_ids=[1, 14])
+        native = native_config(flat)
+        self.assertEqual(native["architectures"], flat["architectures"])
+        self.assertNotIn("rope_scaling", native)
+        for key in ("max_position_embeddings", "rope_scaling", "engram_layer_ids", "n_routed_experts"):
+            self.assertEqual(native["text_config"][key], flat[key])
+        with self.assertRaises(ValueError):
+            native_config(dict(flat, num_hidden_layers=10))
 
     def test_decode_matches_prefill(self):
         assets = dict(token_map=list(range(50)), pad_token_id=2, primes=[[[13] * 8] * 3],
