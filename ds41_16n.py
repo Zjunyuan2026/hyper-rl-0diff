@@ -1,0 +1,223 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Run a bounded 16-node Ray and HCCL check using a local AscendJob image."""
+
+import argparse
+import json
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+SMOKE = """import os, torch, torch_npu, torch.distributed as dist
+from datetime import timedelta
+local = int(os.environ["LOCAL_RANK"])
+torch.npu.set_device(local)
+dist.init_process_group("hccl", timeout=timedelta(seconds=300))
+try:
+    rank = dist.get_rank()
+    if dist.get_world_size()!=256: raise RuntimeError("expected 256 ranks")
+    x = torch.tensor([rank+1], dtype=torch.float32, device=f"npu:{local}")
+    dist.all_reduce(x)
+    if x.item()!=32896: raise RuntimeError("bad sum")
+    from pathlib import Path
+    (Path(__file__).resolve().parent/f"rank-{rank}.ok").touch()
+    print(f"HCCL_OK rank={rank} sum=32896", flush=True)
+finally:
+    dist.destroy_process_group()
+"""
+BOOT = r"""set -eo pipefail
+cd "$PROJECT_ROOT"
+export PYTHONPATH="$RUN:$PROJECT_ROOT:$EXTRA_PATH:${PYTHONPATH:-}"
+export PYTHONDONTWRITEBYTECODE=1 RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY RAY_ADDRESS
+ulimit -n 65535 || true
+if [[ $ROLE == Master ]]; then i=0; else i=$((10#${POD_NAME##*-}+1)); fi
+(( i>=0 && i<16 ))
+exec > >(tee "$RUN/start-$i.log") 2>&1
+trap 'touch "$RUN/failed-$i"' ERR
+test -r "$PROJECT_ROOT/hyper_rl/launcher/launch_multinode.py"
+for path in ${EXTRA_PATH//:/ }; do test -d "$path"; done
+python -c 'import torch,torch_npu; n=torch.npu.device_count(); print("NPU",n); assert n==16'
+unset RANK WORLD_SIZE LOCAL_RANK LOCAL_WORLD_SIZE MASTER_ADDR MASTER_PORT
+opts=(--node-ip-address="$HCCL_IF_IP" --resources="{\"NPU\":16,\"rl_node_${i}\":1}" --min-worker-port=20000 --max-worker-port=28999 --disable-usage-stats)
+if (( i==0 )); then
+    ray start --head --port=6166 --include-dashboard=false "${opts[@]}"
+    echo "$HCCL_IF_IP" > "$RUN/ip.tmp"
+    mv "$RUN/ip.tmp" "$RUN/ip"
+    export RAY_ADDRESS="$HCCL_IF_IP:6166"
+    python -c 'import ray,time
+ray.init(address="auto")
+for _ in range(180):
+    nodes=[n for n in ray.nodes() if n["Alive"]]
+    if len(nodes)==16 and len({n["NodeManagerAddress"] for n in nodes})==16: break
+    time.sleep(2)
+else: raise RuntimeError("expected 16 Ray nodes")'
+    python -m hyper_rl.launcher.launch_multinode --nodes 16 --nproc 16 --device-base 0 --no-relay --no-cleanup --workdir "$RUN" --run-id probe --master-addr "$HCCL_IF_IP" --config "$RUN/probe.json" --module ds41_probe
+    for rank in {0..255}; do test -f "$RUN/rank-$rank.ok"; done
+    echo "PASS 16 nodes / 256 ranks"
+    touch "$RUN/pass"
+else
+    until test -s "$RUN/ip"; do sleep 2; done
+    ray start --address="$(cat "$RUN/ip"):6166" "${opts[@]}"
+    until test -e "$RUN/pass"; do sleep 2; done
+fi
+"""
+
+
+def manifest(name, zone, template, extra_path):
+    """Use the local job's image, namespace, placement and existing volume mappings."""
+    import copy
+
+    job = copy.deepcopy(template)
+    spec = job["spec"]
+    labels = {"ds41-probe": name}
+    meta = job["metadata"]
+    meta["name"] = name
+    meta.setdefault("labels", {}).update(labels)
+    meta["labels"]["fault-retry-times"] = "0"
+    roles = spec["replicaSpecs"]
+    master = roles["Master"]
+    if set(roles) != {"Master"}:
+        raise ValueError("Provide a single-node Master template")
+    roles["Worker"] = copy.deepcopy(master)
+    for role, replica in roles.items():
+        replica.update(replicas=1 if role == "Master" else 15, restartPolicy="Never")
+        item = replica["template"]
+        item.setdefault("metadata", {}).setdefault("labels", {}).update(labels)
+        pod = item["spec"]
+        pod.pop("priorityClassName", None)
+        pod.pop("priority", None)
+        pod.update(activeDeadlineSeconds=1260, terminationGracePeriodSeconds=30)
+        if zone:
+            pod["nodeSelector"]["zone"] = zone
+        if len(pod["containers"]) != 1 or pod.get("initContainers"):
+            raise ValueError("Expected a single training container without init containers")
+        container = pod["containers"][0]
+        names = {v["name"] for v in pod["volumes"] if v.get("hostPath", {}).get("path") == str(ROOT)}
+        roots = [v["mountPath"] for v in container["volumeMounts"] if v["name"] in names and not v.get("readOnly")]
+        if not roots:
+            raise ValueError("The template must mount this checkout read-write on all nodes")
+        root = roots[0]
+        for field in ("requests", "limits"):
+            if str(container["resources"][field].get("huawei.com/Ascend910")) != "16":
+                raise ValueError("Expected a 16-device template")
+        env = [
+            dict(name="PROJECT_ROOT", value=root),
+            dict(name="ROLE", value=role),
+            dict(name="RUN", value=f"{root}/results/{name}"),
+            dict(name="EXTRA_PATH", value=extra_path),
+            dict(name="HCCL_IF_IP", valueFrom=dict(fieldRef=dict(fieldPath="status.hostIP"))),
+            dict(name="POD_NAME", valueFrom=dict(fieldRef=dict(fieldPath="metadata.name"))),
+        ]
+        container.pop("args", None)
+        container.update(workingDir=root, env=env,
+                         command=["/bin/bash", "-c", 'exec timeout -k 15s 1200s bash "$RUN/start.sh"'])
+    policy = spec.setdefault("runPolicy", {})
+    policy["backoffLimit"] = 0
+    policy.setdefault("schedulingPolicy", {})["minAvailable"] = 16
+    return job
+
+
+def kube(namespace, *args, timeout=45):
+    """Use the management node's existing noninteractive kubectl credentials."""
+    command = ["sudo", "-n", "kubectl", "-n", namespace, *args]
+    return subprocess.check_output(command, text=True, timeout=timeout).strip()
+
+
+def monitor(namespace, name, directory):
+    """Wait for all rank markers or a bounded failure."""
+    end = time.monotonic() + 1500
+    while time.monotonic() < end:
+        if (directory / "pass").exists():
+            print("PASS 16 nodes / 256 ranks", flush=True)
+            return
+        if any(directory.glob("failed-*")):
+            sys.exit(f"Pod failure. See {directory}")
+        pods = json.loads(kube(namespace, "get", "pods", "-l", "ds41-probe=" + name, "-o", "json"))["items"]
+        states = [pod["status"]["phase"] for pod in pods]
+        print("Running", states.count("Running"), "Pending", states.count("Pending"), flush=True)
+        if "Failed" in states:
+            sys.exit("Failed Pod")
+        time.sleep(10)
+    sys.exit("Timeout")
+
+
+def cleanup(namespace, name, uid):
+    """Only delete the job created for this run."""
+    actual = kube(namespace, "get", "ascendjob", name, "--ignore-not-found", "-o", "jsonpath={.metadata.uid}")
+    if actual:
+        if actual != uid:
+            sys.exit(f"Unknown job UID. Check {name} manually")
+        print(kube(namespace, "delete", "ascendjob", name, "--cascade=foreground", "--wait=true",
+                   "--timeout=180s", timeout=190))
+    left = kube(namespace, "get", "pods", "-l", "ds41-probe=" + name, "-o", "name")
+    if left:
+        sys.exit("Check remaining Pods: " + left)
+    print("No matching Pods remain")
+
+
+def interrupt(*_):
+    """Return control to the job cleanup handler."""
+    raise KeyboardInterrupt
+
+
+def main():
+    """Render locally by default. Only run creates an AscendJob."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["render", "check", "run"], nargs="?", default="render")
+    parser.add_argument("--zone")
+    parser.add_argument("--extra-path", default="")
+    parser.add_argument("--template", type=Path, required=True)
+    args = parser.parse_args()
+    template = json.loads(args.template.read_text(encoding="utf-8"))
+    namespace = template["metadata"]["namespace"]
+    name = "ds41-check-" + uuid.uuid4().hex[:16]
+    directory = ROOT / "results" / name
+    if not (ROOT / "hyper_rl/launcher/launch_multinode.py").is_file():
+        sys.exit("Missing launcher")
+    directory.mkdir(parents=True, exist_ok=False)
+    job = manifest(name, args.zone, template, args.extra_path)
+    for filename, data in {"start.sh": BOOT, "ds41_probe.py": SMOKE, "probe.json": "{}",
+                           "job.json": json.dumps(job, indent=2)}.items():
+        (directory / filename).write_text(data, encoding="utf-8")
+    print(directory, namespace, args.zone, flush=True)
+    if args.action == "render":
+        return
+    path = str(directory / "job.json")
+    print(kube(namespace, "create", "--dry-run=server", "-f", path))
+    if args.action == "check":
+        return
+    print(f"Emergency cleanup: sudo kubectl delete ascendjob {name} -n {namespace} "
+          "--cascade=foreground --wait=true --timeout=180s", flush=True)
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, interrupt)
+    uid = None
+    try:
+        uid = kube(namespace, "create", "-f", path, "-o", "jsonpath={.metadata.uid}")
+        monitor(namespace, name, directory)
+    finally:
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
+        cleanup(namespace, name, uid)
+
+
+if __name__ == "__main__":
+    main()
