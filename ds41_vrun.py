@@ -46,6 +46,16 @@ def initialize():
     all_ranks, ep, pair = topology(host, port, rank, size)
     if rank == 0:
         print("FLASH HCCL", size, ep.size(), pair.size(), flush=True)
+    # Bind the continuous forward, metadata and gradient APIs before loading vLLM's paged vendor.
+    from hyper_parallel.components.ops.impl.dsa._sparse_flash_mla import sparse_flash_mla
+    q = torch.zeros(1, 16, 128, 512, dtype=torch.bfloat16, device=device, requires_grad=True)
+    kv = torch.ones(1, 1, 128, 512, dtype=torch.bfloat16, device=device, requires_grad=True)
+    sink = torch.zeros(16, device=device, requires_grad=True)
+    result = sparse_flash_mla(q, kv, None, None, sink, 512**-0.5, 0, 128, 0, ((0, 128, 0, 0, 0),))
+    result.float().mean().backward()
+    torch.npu.synchronize()
+    if rank == 0:
+        print("FLASH continuous API ready", os.environ.get("ASCEND_CUSTOM_OPP_PATH"), flush=True)
     return rank, device, expected, all_ranks, ep, pair
 
 
