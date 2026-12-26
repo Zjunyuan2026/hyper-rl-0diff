@@ -23,7 +23,7 @@ from unittest.mock import patch
 
 import torch
 
-from ds41_native import LocalExperts, Rows, native_config, preserve_cache_pages, release_weights, transfer
+from ds41_native import LayerTrace, LocalExperts, Rows, native_config, preserve_cache_pages, release_weights, transfer
 from ds41_vrun import configure_native_opp
 
 
@@ -153,3 +153,34 @@ class TestNative(unittest.TestCase):
             self.assertTrue(torch.equal(model.weight, source))
             self.assertNotEqual(model.weight.data_ptr(), source.data_ptr())
             self.assertEqual(release_weights(model), 1)
+
+    def test_compare_matching_positions(self):
+        class Attention(torch.nn.Module):
+            def forward(self, positions, x):
+                return x
+
+        def wrapper(attention):
+            layer = SimpleNamespace(self_attn=attention, mlp=torch.nn.Identity())
+            return SimpleNamespace(model=SimpleNamespace(layers=[layer]))
+
+        a, b = wrapper(Attention()), wrapper(torch.nn.Identity())
+        trace = LayerTrace()
+        trace.attach(a, native=True)
+        x = torch.eye(6)
+        with torch.inference_mode():
+            for size in (2, 3):
+                trace.start(size)
+                for part in (x[:size], x[size:size+1], x[size+1:size+2]):
+                    layer = a.model.layers[0]
+                    layer.mlp(layer.self_attn(None, part))
+        trace.attach(b, native=False)
+        layer = b.model.layers[0]
+        layer.mlp(layer.self_attn(x[None]))
+        with patch("builtins.print") as emit:
+            trace.finish(2)
+        self.assertFalse(trace.handles or trace.values)
+        self.assertEqual(emit.call_count, 2)
+        for i, event in enumerate(emit.call_args_list):
+            data = json.loads(event.args[1])
+            self.assertEqual(data["position"], i)
+            self.assertEqual(data["input_output"], {"0.mlp": [1, 1], "0.self_attn": [1, 1]})

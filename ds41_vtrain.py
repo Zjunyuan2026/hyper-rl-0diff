@@ -132,6 +132,9 @@ def run(path, rank, device, expected, world, ep, pair):
         status("vllm_rollout", version=version, trial=trial, actions=limit)
         started = time.monotonic()
         seed = 82000 + trial * 256 + rank
+        trace = engine.trace if full and not rank and not version else None
+        if trace is not None:
+            trace.start(len(prompt))
         ids, saved = sample(prompt, row, seed, limit, "train")
         n = len(ids)
         reward = int(extract_answer(tok.decode(ids, skip_special_tokens=True)) == target)
@@ -161,10 +164,14 @@ def run(path, rank, device, expected, world, ep, pair):
         tokens = torch.full((1, width), 2, dtype=torch.long)
         tokens[0, :len(prompt)+n] = torch.tensor(prompt + ids)
         actor.train()
+        if trace is not None:
+            trace.attach(actor, native=False)
         with offload(actor, device):
             begin = len(prompt) - 1
             logits = actor(input_ids=tokens.to(device), use_cache=False,
                            logits_to_keep=slice(begin, begin + n)).logits[0].float()
+            if trace is not None:
+                trace.finish(n)
             scores = logits.log_softmax(-1).gather(1, torch.tensor(ids, device=device)[:, None]).flatten().cpu()
             mismatch = scores.detach().view(torch.int32) != saved.view(torch.int32)
             if not native and mismatch.any():

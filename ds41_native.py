@@ -215,7 +215,68 @@ def preserve_cache_pages(builder, *, log=False):
     builder.__init__ = init
 
 
-def install(meta, stage, group, actor, *, progress=False, full=False):
+class LayerTrace:
+    """Compare the final prompt position and the first decode position on rank zero."""
+
+    def __init__(self):
+        self.handles = []
+        self.values = {}
+        self.prefix = 0
+
+    def attach(self, model, *, native):
+        def capture(key, index):
+            def hook(module, args, output):
+                if not self.prefix or len(args) <= index:
+                    return
+                x = args[index]
+                y = output[0] if isinstance(output, tuple) else output
+                if not isinstance(x, torch.Tensor) or not isinstance(y, torch.Tensor):
+                    return
+                x = x.detach().reshape(-1, x.shape[-1])
+                y = y.detach().reshape(-1, y.shape[-1])
+                if x.shape != y.shape:
+                    return
+                for pos in (0, 1):
+                    offset = self.prefix - 1 + pos
+                    if native:
+                        if len(x) != (1 if pos else self.prefix) or (native, key, pos) in self.values:
+                            continue
+                        offset = len(x) - 1
+                    if offset < len(x):
+                        self.values[native, key, pos] = (x[offset].clone(), y[offset].clone())
+            return hook
+
+        for i, layer in enumerate(model.model.layers):
+            for name in ("self_attn", "mlp"):
+                index = int(native and name == "self_attn")
+                self.handles.append(getattr(layer, name).register_forward_hook(capture((i, name), index)))
+
+    def start(self, prefix):
+        self.values.clear()
+        self.prefix = prefix
+
+    def finish(self, actions):
+        for handle in self.handles:
+            handle.remove()
+        self.handles.clear()
+        for pos in range(min(actions, 2)):
+            keys = sorted(key for native, key, p in self.values if native and p == pos and
+                          (False, key, p) in self.values)
+            if not keys:
+                print("FLASH trace_unavailable", pos, flush=True)
+                continue
+            def vectors(native):
+                return torch.stack([v for key in keys for v in self.values[native, key, pos]]).float().cpu()
+            scores = F.cosine_similarity(vectors(True), vectors(False)).view(-1, 2).tolist()
+            for k in range(0, len(keys), 8):
+                data = {f"{i}.{name}": [round(n, 6) for n in pair]
+                        for (i, name), pair in zip(keys[k:k+8], scores[k:k+8])}
+                print("FLASH layer_cos", json.dumps(dict(position=pos, input_output=data)), flush=True)
+        self.values.clear()
+        self.prefix = 0
+
+
+def install(meta, stage, group, actor, *, progress=False, full=False, trace=None):
     """Use the vendor decoder and attention unchanged, with shard-aware loading and lookup."""
     from vllm import ModelRegistry
     from vllm.plugins import load_general_plugins
@@ -253,6 +314,8 @@ def install(meta, stage, group, actor, *, progress=False, full=False):
             for i in (1, 14):
                 model.model.layers[i].engram = native.AscendEngram(model.config, None, f"model.layers.{i}.engram")
         model.model.register_forward_pre_hook(with_rows, with_kwargs=True)
+        if trace is not None:
+            trace.attach(model, native=True)
         transfer(model, actor, 0)
         print("Native tensors initialized", type(model).__name__, len(list(model.parameters())), flush=True)
         return set(dict(model.named_parameters()))
@@ -289,7 +352,9 @@ class NativeEngine(Engine):
         for name in ("tokenizer.json", "tokenizer_config.json"):
             (folder / name).symlink_to((meta / name).resolve())
         save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
-        cls = install(meta, stage, group, actor, progress=capacity > 256 and rank == 0, full=capacity > 256)
+        self.trace = LayerTrace() if capacity > 256 and rank == 0 else None
+        cls = install(meta, stage, group, actor, progress=self.trace is not None, full=capacity > 256,
+                      trace=self.trace)
         self.llm = LLM(model=str(folder), tokenizer=str(folder), skip_tokenizer_init=False,
                        dtype="bfloat16", enforce_eager=True, language_model_only=True,
                        max_model_len=capacity, tensor_parallel_size=1, max_num_seqs=1, block_size=128,
