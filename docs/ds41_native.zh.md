@@ -123,6 +123,32 @@ source scripts/ds41_hp_env.sh && timeout -k 8s 185s torchrun --standalone --npro
 | 显式单步计算，第 2 层 | 0.999998 | 0.999998 | 0.999996 |
 | 显式单步计算，第 39 层 | 0.998377 | 0.997212 | 0.999111 |
 
+### 保留原生融合算子的修复验证
+
+两次在隔离推理进程里把 `vllm_ascend_csa_v2` 放在镜像包前面，原生解码与 CPU 复算在以上三个长度的余弦均为 0.999999。共进程时训练包优先，追加该推理包后仍有偏差。直接让推理包优先会破坏 HP 连续注意力。即使把纯滑窗前向的 `cmp_ratio` 调整为 0，训练前向仍报 tiling 失败。这些试验未改变正式训练的调用参数。
+
+实验补丁组合 `train-paged` 在 `ops-transformer` 的训练补丁上补充原生分页 CSA 的分核条件。仅匹配 Arch22、TND 查询、PA_BBND 缓存、512 维、压缩 TopK 512、隐式滑窗和压缩比例 1 或 2。在该分支关闭元数据算子的分行调度，保持进程 Level 3，继续使用 vLLM 原生 SparseFlashMLA。显式计算只存在于诊断探针。此补丁仍需 A3 编译和实测。
+
+先在具备 CANN 9.2.1 编译工具和依赖的开发容器内执行以下命令。把 `OPS_TRANSFORMER` 设为包含提交 `0b08075141913daeaf1e856faf7480ed393c8949` 的本地 Git 仓库路径。脚本从该提交提取临时副本，只重建 AICPU 库，并将训练 OPP 复制到独立的 `$DS41_ARTIFACTS/train_smla_paged`（默认使用 `/home/rl/.validation`），拒绝覆盖已存在的目标。
+
+```bash
+cd /repo && bash scripts/ds41_build_paged.sh "$OPS_TRANSFORMER"
+```
+
+在管理机仓库根目录执行下行，确认两颗开发 Die 的原生两路 KV 检查与 HP 连续前向、反向检查都通过。后者对长度 384 的纯滑窗和两种压缩比例检查最后一行两个标记维度的输出，以及各输入梯度是否有限、非零。
+
+```bash
+DS41_PAGED_OPP=1 bash scripts/ds41_rollout.sh check-attention
+```
+
+在同一开发容器的干净 shell 中，设置好 `META` 后复核混合环境的 `combined` 结果。隔离进程移除训练包，仅作对照。必须看原生调用的 `op_vs_ref` 和跨页后的层输出。
+
+```bash
+cd /repo && export DS41_PAGED_OPP=1 && source scripts/ds41_hp_env.sh && timeout -k 8s 195s torchrun --standalone --nproc-per-node=2 ds41_native.py "$META" --compare-opp
+```
+
+验证通过后，管理机入口使用 `DS41_PAGED_OPP=1 bash scripts/ds41_rollout.sh` 才会选择该包并提交 16 机任务。每个 rank 在原生模型启动前再次检查两路 KV。未设置该变量的入口仍使用原环境，保留上述已知偏差。检查通过也不能代替真实权重下的奖励和 LogP 验收。
+
 ## 复跑短回答与单独审计
 
 先按基线文档准备模板、元数据和模型。管理机使用已验证的代码或其兼容后续版本。下列 Bash 命令每行可单独复制，先在仓库根目录按实际情况替换元数据目录和调度区域。时间限制是资源保护上限。

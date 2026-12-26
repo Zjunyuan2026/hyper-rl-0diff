@@ -27,6 +27,12 @@ data=${DATA:-../dataset/gsm8k-6400-500}
 meta=${META:-results/flash-meta-KyPa0O}
 zone=${ZONE:-production}
 minutes=${MINUTES:-55}
+opp_flags=()
+case "${DS41_PAGED_OPP:-0}" in
+    0) ;;
+    1) opp_flags+=(--paged-opp) ;;
+    *) echo 'DS41_PAGED_OPP must be 0 or 1' >&2; exit 2 ;;
+esac
 namespace=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["metadata"]["namespace"])' "$template")
 mkdir -p logs
 log=$(mktemp "logs/ds41-rollout-$(date +%Y%m%d-%H%M%S)-XXXXXX")
@@ -35,15 +41,18 @@ sudo -v
 if [[ "$action" == check-attention ]]; then
     relative=$(python -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve().relative_to(pathlib.Path.cwd()))' "$meta")
     pod=${AUDIT_POD:-zhangjunyuan-hyper-rl-0diff-master-0}
-    sudo kubectl exec -n "$namespace" "$pod" -- bash -c \
+    sudo kubectl exec -n "$namespace" "$pod" -- env DS41_PAGED_OPP="${DS41_PAGED_OPP:-0}" bash -c \
         'cd /repo && source scripts/ds41_hp_env.sh && exec timeout -k 8s 110s torchrun --standalone --nproc-per-node=2 ds41_native.py "$1" --check-branches' \
         check "/repo/$relative" 2>&1 | tee -a "$log"
     for rank in 0 1; do
         for ratio in 1 2; do
             grep -qE "^PASS native KV visibility rank=$rank heads=[0-9]+ ratio=$ratio$" "$log" || exit 1
         done
+        for ratio in 0 1 2; do
+            grep -qE "^PASS HP attention gradient rank=$rank heads=[0-9]+ ratio=$ratio$" "$log" || exit 1
+        done
     done
-    echo 'PASS native attention visibility on both development ranks' | tee -a "$log"
+    echo 'PASS native attention visibility and HP gradients on both development ranks' | tee -a "$log"
     exit 0
 fi
 if [[ "$action" == train ]]; then
@@ -54,7 +63,7 @@ if [[ "$action" == train ]]; then
     fi
 fi
 date | tee -a "$log"
-python -u -B ds41_16n.py "$action" --native --full-rollout --template "$template" --zone "$zone" \
+python -u -B ds41_16n.py "$action" --native --full-rollout "${opp_flags[@]}" --template "$template" --zone "$zone" \
     --model "$model" --data "$data" --meta "$meta" --minutes "$minutes" 2>&1 | tee -a "$log"
 if [[ "$action" == train-check ]]; then exit 0; fi
 job=$(grep -m1 -oE 'ds41-grpo-[0-9a-f]{16}' "$log")

@@ -569,6 +569,33 @@ def _compare_attention(engine: NativeEngine, rank: int, compare_opp: bool) -> No
             _compare_positions(engine, "explicit-decode")
 
 
+def _check_continuous(attention, device, heads, ratio):
+    """Exercise HP's forward and gradient bindings on the same two-bank marker."""
+    size = 384
+    count = size // ratio if ratio else 0
+    q = torch.zeros(1, heads, size, 512, device=device, dtype=torch.bfloat16)
+    raw = q.new_zeros(1, 1, size, 512)
+    raw[..., 0] = 1
+    sink = torch.zeros(heads, device=device, dtype=torch.float32)
+    inputs = [q, raw, sink]
+    cmp = ids = None
+    if ratio:
+        cmp = q.new_zeros(1, count, 512)
+        cmp[..., 1] = 1
+        inputs.append(cmp)
+        ids = _causal_indices(size, size, ratio, count, device).unsqueeze(0)
+    for t in inputs:
+        t.requires_grad_(True)
+    out = attention(q, raw, cmp, ids, sink, 512**-0.5, ratio, 128, 0, ((0, size, 0, count, 0),))
+    expected = torch.tensor([128, count], dtype=torch.float32) / (129 + count)
+    torch.testing.assert_close(out[0, -1, :, :2].detach().float().cpu(), expected.expand(heads, 2),
+                               atol=0.004, rtol=0.)
+    out[0, -1, :, 0].float().sum().backward()
+    for t in inputs:
+        if t.grad is None or not torch.isfinite(t.grad).all().item() or not t.grad.abs().max().item():
+            raise RuntimeError(f"Invalid continuous attention gradient for {tuple(t.shape)} ratio={ratio}")
+
+
 def check_attention_branches(meta: Path, device: torch.device, rank: int) -> None:
     """Check visibility of the two independent KV banks before using a full checkpoint."""
     from hyper_rl.unified_execution.ops.attention.paged_sparse_mla import PagedSparseMLA
@@ -590,6 +617,12 @@ def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=
     rank, device, *_ = initialize(inference_probe=compare_opp and os.environ["LOCAL_RANK"] == "1")
     if branches:
         check_attention_branches(meta, device, rank)
+        if not compare_opp:
+            from hyper_parallel.components.ops.impl.dsa._sparse_flash_mla import sparse_flash_mla
+            heads = json.loads((meta / "config.json").read_bytes())["num_attention_heads"]
+            for ratio in (0, 1, 2):
+                _check_continuous(sparse_flash_mla, device, heads, ratio)
+                print(f"PASS HP attention gradient rank={rank} heads={heads} ratio={ratio}", flush=True)
         return
     from ds41_model import skeleton
     from ds41_experts import shard_experts

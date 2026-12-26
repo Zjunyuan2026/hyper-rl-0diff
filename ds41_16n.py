@@ -288,6 +288,7 @@ def main():
     parser.add_argument("--meta", type=Path)
     parser.add_argument("--vllm", action="store_true", help="Independent vLLM, rank-local publication, short responses")
     parser.add_argument("--native", action="store_true", help="Native Ascend V4.1 forward, measure logprob drift")
+    parser.add_argument("--paged-opp", action="store_true", help="Use the private combined train-paged OPP")
     parser.add_argument("--full-rollout", action="store_true",
                         help="Use step-by-step GSM8K prompts and up to 256 new tokens before and after each update")
     parser.add_argument("--minutes", type=int, default=70)
@@ -302,6 +303,13 @@ def main():
         parser.error("--native requires train or train-check and excludes --vllm")
     if args.full_rollout and not args.native:
         parser.error("--full-rollout requires --native")
+    if args.paged_opp and not args.native:
+        parser.error("--paged-opp requires --native")
+    if args.paged_opp:
+        package = ROOT / ".validation/train_smla_paged/opp/vendors/custom_transformer"
+        for component in ("bin/set_env.bash", "op_impl/cpu/aicpu_kernel/impl/libtransformer_aicpu_kernels.so"):
+            if not (package / component).is_file() or not (package / component).stat().st_size:
+                parser.error(f"Missing private train-paged component: {package / component}")
     if args.vllm and not training:
         parser.error("--vllm requires train or train-check")
     if training and (not args.model or not args.meta or not 5 <= args.minutes <= 110):
@@ -327,6 +335,9 @@ def main():
         print("Independent vLLM TP1, EP128, two short-answer updates", flush=True)
     if args.native:
         config.update(native=True, vllm=True)
+        if args.paged_opp:
+            config["paged_opp"] = True
+            print("Native CSA metadata package: train_smla_paged", flush=True)
         if args.full_rollout:
             config.update(full_rollout=True, prompt_format="miles_chat")
         mode = "256-token rollouts" if args.full_rollout else "short-answer rollouts"

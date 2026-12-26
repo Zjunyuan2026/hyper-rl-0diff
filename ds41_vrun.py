@@ -27,7 +27,9 @@ def configure_native_opp(*, isolate=False):
         # Only for the inference-only control process. HP needs the training ABI for backward.
         for key in ("ASCEND_CUSTOM_OPP_PATH", "LD_LIBRARY_PATH"):
             if key in os.environ:
-                os.environ[key] = ":".join(p for p in os.environ[key].split(":") if "/train_smla_v1/" not in p)
+                paths = os.environ[key].split(":")
+                exclude = {"train_smla_paged", "train_smla_v1"}
+                os.environ[key] = ":".join(p for p in paths if exclude.isdisjoint(Path(p).parts))
     paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(":")
     if vendor not in paths:
         os.environ["ASCEND_CUSTOM_OPP_PATH"] = ":".join(filter(None, [*paths, vendor]))

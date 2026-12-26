@@ -101,6 +101,9 @@ def run(path, rank, device, expected, world, ep, pair):
     status("starting_vllm", allocated_gib=actor_bytes / 2**30)
     if native:
         from ds41_native import NativeEngine
+        if spec.get("paged_opp"):
+            from ds41_native import check_attention_branches
+            check_attention_branches(meta, device, rank)
         engine = NativeEngine(meta, Path(spec["stage"]), ep, actor, rank, capacity=max(256, width))
         status("native_decoder", implementation=engine.implementation, layers=40, experts=384)
     else:

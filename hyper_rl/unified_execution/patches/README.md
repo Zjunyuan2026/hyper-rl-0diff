@@ -10,6 +10,7 @@ Hyper-RL 的 Python 导入、模型构造及 worker 启动都不会应用补丁�
 | --- | --- | --- | --- |
 | `vllm-shutdown` | vLLM `ced6857a` | 多 API 进程正常停服时的可选修复 | [先取消空闲消费者](vllm/runtime/idle-shutdown.patch) |
 | `train-explicit` | ops-transformer `0b080751` | HP 连续 KV，推理显式 SWA 索引 | [CSA 和单 Query SWA](ops-transformer/arch22/sparse_flash_mla/smla-level3.patch) |
+| `train-paged` | ops-transformer `0b080751` | 实验性共进程 HP 连续 KV 和原生 vLLM 分页 CSA | 在上一行基础上增加[分页 CSA 分核](ops-transformer/arch22/sparse_flash_mla/paged-csa-metadata.patch) |
 | `train-aligned` | ops-transformer `0b080751` | HP 连续 KV，保留多 Query SWA | [仅修 CSA](ops-transformer/arch22/sparse_flash_mla/csa-only.patch) |
 | `paged-explicit` | vLLM-Ascend `c09d3e20b` | 分页 Attention，显式 SWA | [CSA 分核](vllm-ascend/arch22/sparse_flash_mla/csa-metadata.patch)、[KV 顺序](vllm-ascend/arch22/sparse_flash_mla/ordered-kv.patch) |
 | `paged-aligned` | vLLM-Ascend `c09d3e20b` | 分页 Attention，多 Query SWA | 在上行基础上增加 [Query 对齐](vllm-ascend/arch22/sparse_flash_mla/aligned-swa.patch) |

@@ -38,6 +38,15 @@ def _template(root: Path) -> dict:
 class TestInputs(unittest.TestCase):
     """No Kubernetes credentials or accelerator dependencies are used."""
 
+    def test_missing_paged_package_prevents_submission(self):
+        args = ["launcher", "train", "--template", "template.json", "--native", "--paged-opp"]
+        with tempfile.TemporaryDirectory() as folder, patch.object(launcher, "ROOT", Path(folder)), \
+                patch.object(sys, "argv", args), patch.object(launcher, "kube") as kube, \
+                patch("sys.stderr") as error, self.assertRaises(SystemExit):
+            launcher.main()
+        self.assertIn("Missing private train-paged component", str(error.write.call_args))
+        kube.assert_not_called()
+
     def test_response_is_printed_once_without_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as folder, patch("builtins.print") as emit:
             root = Path(folder)

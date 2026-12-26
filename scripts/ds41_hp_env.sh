@@ -3,10 +3,18 @@
 root=${PROJECT_ROOT:-/repo}
 private=${DS41_ARTIFACTS:-/home/rl/.validation}
 train="$private/train_smla_v1"
+opp="$train/opp"
+if [[ ${DS41_PAGED_OPP:-0} == 1 ]]; then
+    opp="$private/train_smla_paged/opp"
+    test -s "$opp/vendors/custom_transformer/op_impl/cpu/aicpu_kernel/impl/libtransformer_aicpu_kernels.so" || {
+        echo "Missing private train-paged metadata library under $opp" >&2
+        return 1
+    }
+fi
 multi="$private/hyper_multicore_0.5.0"
 unset ASCEND_CUSTOM_OPP_PATH VLLM_BATCH_INVARIANT
 source "$multi/hyper_multicore/lib/set_env.bash" || return 1
-source "$train/opp/vendors/custom_transformer/bin/set_env.bash" || return 1
+source "$opp/vendors/custom_transformer/bin/set_env.bash" || return 1
 export ASCEND_OPP_PATH="$private/indexer_topk_v1/opp"
 export PYTHONPATH="$train/python:$multi:$private/hp_5d16466e:$root:${PYTHONPATH:-}"
 export PYTHONDONTWRITEBYTECODE=1

@@ -1,0 +1,16 @@
+--- a/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
++++ b/attention/sparse_flash_mla_metadata/op_kernel_aicpu/sparse_flash_mla_metadata_aicpu.cpp
+@@ -424,6 +424,13 @@ bool SparseFlashMlaMetadataCpuKernel::ParamsInit()
+     ValidSocVersion validSocVersion = ProcessSocVersion();
+     groupSize_ = numHeadsQ_ / numHeadsKv_;
++    // Arch22 paged CSA has no split-row reduction. Apply the paged
++    // planner rule only to V4.1 paged queries, keeping HP plans intact.
++    if (validSocVersion == ValidSocVersion::ASCEND910 && layoutQ_ == "TND" && layoutKv_ == "PA_BBND" &&
++        hasOriKv_ && oriTopK_ == 0 && hasCmpKv_ && (cmpRatio_ == 1 || cmpRatio_ == 2) &&
++        oriMaskMode_ == 4 && cmpMaskMode_ == 3 && cmpTopK_ == 512 && headDim_ == 512) {
++        isBatchConsistency_ = false;
++    }
+     if (hasOriKv_ && oriTopK_ != 0) {
+         isSparseOriKv_ = true;
+     }
+     if (hasCmpKv_ && cmpTopK_ != 0) {

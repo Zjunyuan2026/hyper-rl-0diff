@@ -25,7 +25,8 @@ from unittest.mock import Mock, call, patch
 import torch
 
 from ds41_native import LayerTrace, LocalExperts, Rows, _causal_indices, _read_pages, _separate_pages
-from ds41_native import _device_rows, _single_query, check_attention_branches, native_config, preserve_cache_pages
+from ds41_native import _check_continuous, _device_rows, _single_query, check_attention_branches
+from ds41_native import native_config, preserve_cache_pages
 from ds41_native import release_weights, transfer
 from ds41_vrun import configure_native_opp
 
@@ -95,6 +96,20 @@ class TestNative(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "invisible branch"):
                     check_attention_branches(path.parent, device, 1)
                 self.assertEqual(emit.call_count, 2)
+
+    def test_continuous_gradient_marker(self):
+        def last_query(q, raw, compressed, ids, sink, scale, ratio, *args):
+            keys = raw[0, 0, -128:].float()
+            if ratio:
+                keys = torch.cat((keys, compressed[0, ids[0, -1]].float()))
+            scores = q[0, :, -1].float() @ keys.T * scale
+            probs = torch.cat((scores, sink[:, None]), dim=-1).softmax(-1)
+            return (probs[:, :-1] @ keys)[None, None].bfloat16()
+
+        for ratio in (0, 1, 2):
+            _check_continuous(last_query, "cpu", 4, ratio)
+        with self.assertRaises(AssertionError):
+            _check_continuous(lambda *args: torch.zeros(1, 1, 4, 512), "cpu", 4, 2)
 
     def test_cache_probe_preserves_or_removes_stride(self):
         class Plane(torch.nn.Module):

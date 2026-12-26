@@ -25,5 +25,6 @@ if __name__ == "__main__":
     entry = "ds41_vrun.py" if spec.get("vllm") else "ds41_train.py"
     os.environ["PROJECT_ROOT"] = root
     os.environ["DS41_ARTIFACTS"] = str(Path(root) / ".validation")
+    os.environ["DS41_PAGED_OPP"] = "1" if spec.get("paged_opp") else "0"
     os.execv("/bin/bash", ["bash", "-c", 'cd "$PROJECT_ROOT" && source scripts/ds41_hp_env.sh && exec "$@"',
                            "ds41", sys.executable, "-B", "-u", entry, *sys.argv[1:]])
