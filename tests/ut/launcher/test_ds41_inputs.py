@@ -99,6 +99,34 @@ class TestInputs(unittest.TestCase):
             worker.write_bytes(b"torch.distributed.elastic.multiprocessing.errors.ChildFailedError: \n")
             with self.assertRaisesRegex(SystemExit, "node11.log.*ChildFailedError"):
                 launcher.monitor("test", "example", root, training=True)
+            worker.write_bytes(b"[rank3]: RuntimeError: NPU out of memory. Tried to allocate 100 MiB\n")
+            with self.assertRaisesRegex(SystemExit, "node11.log.*NPU out of memory"):
+                launcher.monitor("test", "example", root, training=True)
+
+    def test_activation_offload_manifest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "repo"
+            (root / "hyper_rl/launcher").mkdir(parents=True)
+            (root / "hyper_rl/launcher/launch_multinode.py").touch()
+            (root / "ds41_entry.py").touch()
+            model, data = root.parent / "weights", root.parent / "data"
+            model.mkdir()
+            data.mkdir()
+            template = root / "template.json"
+            template.write_text(json.dumps(_template(root)), encoding="utf-8")
+            args = ["launcher", "train-check", "--model", str(model), "--data", str(data), "--meta", str(root),
+                    "--template", str(template), "--native", "--full-rollout"]
+            for flags, enabled in (([], True), (["--no-activation-offload"], False)):
+                with patch.object(launcher, "ROOT", root), patch.object(sys, "argv", args + flags), \
+                        patch.object(ds41_preflight, "checkpoint"), patch.object(ds41_preflight, "parquet"), \
+                        patch.object(launcher, "prepare_training", return_value={}), \
+                        patch.object(launcher, "kube") as kube:
+                    launcher.main()
+                kube.assert_called_once()
+                path = Path(kube.call_args.args[-1]).with_name("probe.json")
+                spec = json.loads(path.read_bytes())
+                self.assertIs(spec["activation_offload"], enabled)
+                self.assertTrue(spec["full_rollout"] and spec["native"] and spec["vllm"])
 
     def test_check_only(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

@@ -27,11 +27,16 @@ data=${DATA:-../dataset/gsm8k-6400-500}
 meta=${META:-results/flash-meta-KyPa0O}
 zone=${ZONE:-production}
 minutes=${MINUTES:-55}
-opp_flags=()
+train_flags=()
 case "${DS41_PAGED_OPP:-0}" in
     0) ;;
-    1) opp_flags+=(--paged-opp) ;;
+    1) train_flags+=(--paged-opp) ;;
     *) echo 'DS41_PAGED_OPP must be 0 or 1' >&2; exit 2 ;;
+esac
+case "${DS41_ACTIVATION_OFFLOAD-1}" in
+    0) train_flags+=(--no-activation-offload) ;;
+    1) ;;
+    *) echo 'DS41_ACTIVATION_OFFLOAD must be 0 or 1' >&2; exit 2 ;;
 esac
 namespace=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["metadata"]["namespace"])' "$template")
 mkdir -p logs
@@ -68,7 +73,7 @@ if [[ "$action" == train ]]; then
     fi
 fi
 date | tee -a "$log"
-python -u -B ds41_16n.py "$action" --native --full-rollout "${opp_flags[@]}" --template "$template" --zone "$zone" \
+python -u -B ds41_16n.py "$action" --native --full-rollout "${train_flags[@]}" --template "$template" --zone "$zone" \
     --model "$model" --data "$data" --meta "$meta" --minutes "$minutes" 2>&1 | tee -a "$log"
 if [[ "$action" == train-check ]]; then exit 0; fi
 job=$(grep -m1 -oE 'ds41-grpo-[0-9a-f]{16}' "$log")

@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Full Flash training with standalone vLLM sampling and explicit shard updates."""
+from contextlib import nullcontext
 import gc
 import json
 import random
@@ -29,6 +30,11 @@ from hyper_rl.algorithm.reward import extract_answer
 
 WIDTH = 128
 LIMIT = 12
+
+
+def activation_context(actor, device, enabled):
+    """Choose saved tensor storage independently of the CPU optimizer."""
+    return offload(actor, device) if enabled else nullcontext()
 
 
 def short_data(meta):
@@ -76,6 +82,9 @@ def run(path, rank, device, expected, world, ep, pair):
     spec = json.loads(path.read_bytes())
     native = spec.get("native", False)
     full = spec.get("full_rollout", False)
+    activation_offload = spec.get("activation_offload", True)
+    if not isinstance(activation_offload, bool) or (not full and not activation_offload):
+        raise ValueError("Expected boolean activation_offload, configurable only for full native rollouts")
     if full and not native:
         raise ValueError("Full rollout requires native vLLM")
     width, limit = (LONG_WIDTH, LONG_LIMIT) if full else (WIDTH, LIMIT)
@@ -90,6 +99,7 @@ def run(path, rank, device, expected, world, ep, pair):
     opt = ShardedAdam(actor, pair, world_group=world)
     trials = 8 if full else 4
     if full:
+        status("offload", activation=activation_offload, optimizer="cpu")
         if spec.get("prompt_format") != "miles_chat":
             raise RuntimeError("Expected a Miles chat run manifest")
         tok, entries = dataset(meta, count=trials * 32, chat=True)
@@ -170,12 +180,13 @@ def run(path, rank, device, expected, world, ep, pair):
         status("vllm_released", allocated_gib=allocated / 2**30, max_extra_gib=retained.item() / 2**30)
         if retained.item() > 6 * 2**30:
             raise RuntimeError("vLLM still holds too much memory for HP backward")
+        released = time.monotonic()
         tokens = torch.full((1, width), 2, dtype=torch.long)
         tokens[0, :len(prompt)+n] = torch.tensor(prompt + ids)
         actor.train()
         if trace is not None:
             trace.attach(actor, native=False)
-        with offload(actor, device):
+        with activation_context(actor, device, activation_offload):
             begin = len(prompt) - 1
             logits = actor(input_ids=tokens.to(device), use_cache=False,
                            logits_to_keep=slice(begin, begin + n)).logits[0].float()
@@ -195,12 +206,21 @@ def run(path, rank, device, expected, world, ep, pair):
             if native and reduce([int(not torch.isfinite(ratio.detach()).all())])[0]:
                 raise RuntimeError("Invalid importance ratio")
             loss = -torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.2) * advantage).sum() * (256 / total)
+            if full:
+                status("hp_forward", version=version, allocated_gib=torch.npu.memory_allocated() / 2**30)
+                forward_done = time.monotonic()
             loss.backward()
+        if full:
+            torch.npu.synchronize()
+            gradients_ready = time.monotonic()
+            peak = torch.tensor([torch.npu.max_memory_allocated()], device=device, dtype=torch.int64)
+            dist.all_reduce(peak, op=dist.ReduceOp.MAX, group=world)
+            max_peak_gib = peak.item() / 2**30
         record = dict(row=row, tokens=prompt + ids, prompt_length=len(prompt), version=version,
                       sampled=saved.tolist(), rescored=scores.detach().tolist(), reward=reward,
                       advantage=advantage, engine=backend, seed=seed)
         if full:
-            record.update(full_rollout=True, prompt_format=spec["prompt_format"],
+            record.update(full_rollout=True, prompt_format=spec["prompt_format"], activation_offload=activation_offload,
                           response=tok.decode(ids, skip_special_tokens=True))
         (output / f"step-{version + 1}-rank-{rank}.json").write_text(json.dumps(record))
         del loss, logits, ratio, scores
@@ -215,6 +235,7 @@ def run(path, rank, device, expected, world, ep, pair):
         updated = time.monotonic()
         count = engine.publish(actor, opt.version)
         dist.barrier(group=world)
+        published = time.monotonic()
         status("published", version=opt.version, tensors=count, ranks=256)
         # The old action and the new action share the prompt, so compare their first position.
         if full:
@@ -238,8 +259,15 @@ def run(path, rank, device, expected, world, ep, pair):
         report.update(changed_first_action=changed, correct=correct, mixed_groups=mixed, tokens=total,
                       bitdiff=diff, post_publish_bitdiff=mismatch, tensors_per_rank=count, engine=backend)
         if native:
+            checked = time.monotonic()
             report.update(rollout_s=generated-started, release_rescore_backward_s=backward_done-generated,
-                          optimizer_s=updated-backward_done, publish_check_s=time.monotonic()-updated)
+                          optimizer_s=updated-backward_done, publish_check_s=checked-updated)
+            if full:
+                report["activation_offload"] = activation_offload
+                status("timing", version=opt.version, release_s=released-generated,
+                       forward_loss_s=forward_done-released, backward_s=gradients_ready-forward_done,
+                       record_cleanup_s=backward_done-gradients_ready, publish_s=published-updated,
+                       post_check_s=checked-published, max_peak_gib=max_peak_gib)
         reports.append(report)
         status("step_complete", **report)
         if not rank:

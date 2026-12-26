@@ -95,6 +95,9 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
             check(record.get("engine") == report.get("engine"), label + " wrong engine")
             check(record.get("full_rollout", False) == full, label + " wrong rollout mode")
             check(record.get("prompt_format") == prompt_format, label + " wrong prompt format")
+            if full:
+                check(record.get("activation_offload", True) is report.get("activation_offload", True),
+                      label + " wrong activation offload mode")
             if prompt_format is not None:
                 prefix = record["tokens"][:record["prompt_length"]]
                 check(full and prompt_format == "miles_chat" and prefix[:2] == [0, 128803] and
@@ -192,6 +195,10 @@ def audit(folder, meta=None):
     reports = json.loads((folder / "steps.json").read_bytes())
     check(len(reports) == 2, "Expected exactly two updates")
     spec = json.loads((folder / "probe.json").read_bytes())
+    if spec.get("full_rollout"):
+        mode = spec.get("activation_offload", True)
+        check(isinstance(mode, bool) and all(r.get("activation_offload", True) is mode for r in reports),
+              "Activation offload mode differs from manifest")
     if spec.get("vllm"):
         audit_publications((folder / "runs/probe/node0.log").read_text(encoding="utf-8", errors="replace"), reports,
                            native=spec.get("native", False))

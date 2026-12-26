@@ -10,6 +10,16 @@
 DS41_PAGED_OPP=1 bash scripts/ds41_rollout.sh
 ```
 
+完整回答模式默认开启 HP 激活卸载。用以下命令只关闭保存激活时的 CPU 卸载，保留 CPU 分片 AdamW、原生 TP1 解码、EP128 和每题 8 条回答。每条命令各提交一个作业，已有基线时只运行对照命令。
+
+```bash
+DS41_PAGED_OPP=1 DS41_ACTIVATION_OFFLOAD=0 bash scripts/ds41_rollout.sh
+```
+
+`FLASH offload` 记录实际模式。审计会核对作业配置、两步报告和各 rank 的记录。
+`FLASH timing` 分开记录释放引擎、前向与损失、反向、记录与清理、权重发布、发布后复测的耗时。
+时间取自 rank 0，包含对应阶段的通信等待。`max_peak_gib` 是截至该步反向结束时各 rank 的累计分配峰值中的最大值，包含之前的推理阶段。显存不足时作业失败并进入回收流程，不会自动改回卸载模式。
+
 省略 `DS41_PAGED_OPP=1` 会继续使用旧训练包，该配置在 A3 上出现过原生解码偏差。新包仅用于显式选择的原生作业。`train --vllm` 的短回答 0diff 基线仍使用原包。
 
 只检查输入和服务端模板可执行 `DS41_PAGED_OPP=1 bash scripts/ds41_rollout.sh train-check`。换环境时可在命令前指定 `MODEL`、`DATA`、`META`、`TEMPLATE`、`ZONE`、`MINUTES` 和 `AUDIT_POD`。默认监控上限 55 分钟，另计回收和审计耗时。管理机缺少 PyArrow 或 tokenizers 时，脚本使用已有开发 Pod 的 `/repo` 只读复算，要求该 Pod 能读到同一仓库及其下的元数据。脚本不会新建或删除开发 Pod。

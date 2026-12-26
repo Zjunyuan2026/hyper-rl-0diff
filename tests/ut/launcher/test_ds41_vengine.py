@@ -26,6 +26,21 @@ from ds41_vrun import _init_local_group
 
 
 class TestRollout(unittest.TestCase):
+    def test_activation_storage(self):
+        with patch.dict(sys.modules, ds41_hp_probe=Mock()):
+            import ds41_vtrain
+
+        actor = torch.nn.Linear(3, 1)
+        device = torch.device("cpu")
+        with patch.object(ds41_vtrain, "offload") as spill:
+            with ds41_vtrain.activation_context(actor, device, False):
+                actor(torch.ones(1, 3)).sum().backward()
+            spill.assert_not_called()
+            torch.testing.assert_close(actor.weight.grad, torch.ones_like(actor.weight))
+            with ds41_vtrain.activation_context(actor, device, True):
+                spill.return_value.__enter__.assert_called_once()
+            spill.assert_called_once_with(actor, device)
+
     def test_miles_single_turn(self):
         with patch.dict(sys.modules, ds41_hp_probe=Mock()):
             from ds41_train import miles_chat_ids

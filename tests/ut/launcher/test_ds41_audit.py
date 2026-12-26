@@ -49,6 +49,8 @@ class TestAudit(unittest.TestCase):
                 self.assertEqual(audit_step(folder, report, 2, 2, 2, inputs, full=True), {0})
                 emit.assert_any_call("Step 2 paired responses n=2 train_formatted=2 train_correct=1 "
                                      "post_formatted=2 post_correct=0")
+            with self.assertRaisesRegex(ValueError, "wrong activation offload mode"):
+                audit_step(folder, dict(report, activation_offload=False), 2, 2, 2, inputs, full=True)
             for change in (dict(version=1), dict(tokens=[1, 32]), dict(tokens=[32, 33]), dict(tokens=[-1, 1]),
                            dict(response="#### 31"), dict(sampled=[-1]), dict(seed=0)):
                 path.write_text(json.dumps({**post, **change}), encoding="utf-8")
