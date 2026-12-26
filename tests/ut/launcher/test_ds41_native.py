@@ -23,7 +23,8 @@ from unittest.mock import patch
 
 import torch
 
-from ds41_native import LayerTrace, LocalExperts, Rows, native_config, preserve_cache_pages, release_weights, transfer
+from ds41_native import LayerTrace, LocalExperts, Rows, _separate_pages, native_config, preserve_cache_pages
+from ds41_native import release_weights, transfer
 from ds41_vrun import configure_native_opp
 
 
@@ -38,6 +39,27 @@ class _Lookup:
 
 class TestNative(unittest.TestCase):
     """Verify the lookup history and the weight lifetime separately from NPU generation."""
+
+    def test_cache_probe_preserves_or_removes_stride(self):
+        class Plane(torch.nn.Module):
+            def bind_kv_cache(self, view):
+                self.kv_cache = [view]
+
+        model = torch.nn.Module()
+        model.long_kv_cache = Plane()
+        model.swa_cache_layer = Plane()
+        slab = torch.ones(8, 128, 1, 4)
+        model.long_kv_cache.bind_kv_cache(slab[:, :64])
+        model.swa_cache_layer.bind_kv_cache(slab)
+        self.assertEqual(_separate_pages(model, compact=False, all_layers=False), 1)
+        private = model.long_kv_cache.kv_cache[0]
+        self.assertEqual(private.stride(), slab.stride())
+        self.assertEqual(private.shape, (8, 64, 1, 4))
+        self.assertNotEqual(private.data_ptr(), slab.data_ptr())
+        self.assertIs(model.swa_cache_layer.kv_cache[0], slab)
+        self.assertEqual(_separate_pages(model, compact=True, all_layers=True), 2)
+        self.assertTrue(model.long_kv_cache.kv_cache[0].is_contiguous())
+        self.assertNotEqual(model.swa_cache_layer.kv_cache[0].data_ptr(), slab.data_ptr())
 
     def test_page_geometry(self):
         class Builder:

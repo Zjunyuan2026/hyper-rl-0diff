@@ -360,7 +360,8 @@ class NativeEngine(Engine):
                        max_model_len=capacity, tensor_parallel_size=1, max_num_seqs=1, block_size=128,
                        max_num_batched_tokens=capacity, enable_prefix_caching=False, enable_chunked_prefill=False,
                        additional_config={"weight_nz_mode": 0},
-                       gpu_memory_utilization=0.48, kv_cache_memory_bytes=512 * 1024**2,
+                       gpu_memory_utilization=0.48, kv_cache_memory_bytes=(160 if stage is None and capacity > 256
+                                                                         else 512) * 1024**2,
                        async_scheduling=False, seed=4800 + rank, logprobs_mode="raw_logprobs")
         name = self.llm.apply_model(lambda m: type(m).__name__)
         if name != [cls.__name__]:
@@ -382,7 +383,28 @@ class NativeEngine(Engine):
         return 964
 
 
-def compare_pages(engine):
+def _separate_pages(model: nn.Module, *, compact: bool, all_layers: bool) -> int:
+    """Probe only. Give each selected owner empty private pages before a fresh request."""
+    suffixes = (".swa_cache_layer", ".long_kv_cache", ".state_cache") if all_layers else (".long_kv_cache",)
+    count = 0
+    for name, module in model.named_modules():
+        if not f".{name}".endswith(suffixes):
+            continue
+        cache = module.kv_cache
+        old = cache[0]
+        if compact or old.is_contiguous():
+            new = old.new_zeros(old.shape)
+        else:
+            backing = old.new_zeros((old.shape[0], old.stride(0)))
+            new = backing.as_strided(old.shape, old.stride())
+        module.bind_kv_cache(new)
+        if module.kv_cache[0].data_ptr() != new.data_ptr():
+            raise RuntimeError(f"Failed to bind a private cache for {name}")
+        count += 1
+    return count
+
+
+def _compare_positions(engine: NativeEngine, mode: str) -> None:
     """Compare one native incremental token with the identical token in a fresh prefill."""
     trace = engine.trace
     for n in (75, 76, 129):
@@ -398,7 +420,11 @@ def compare_pages(engine):
             prefill = trace.values[True, key, 0]
             out[i] = [round(F.cosine_similarity(x.float().cpu(), y.float().cpu(), dim=0).item(), 6)
                       for x, y in zip(decode[key], prefill)]
-        print("NATIVE PAGE COMPARE", n, json.dumps(out), flush=True)
+        print("NATIVE PAGE COMPARE", mode, n, json.dumps(out), flush=True)
+
+
+def compare_pages(engine: NativeEngine, rank: int) -> None:
+    """Compare shared and private cache planes, with and without padding between pages."""
 
     def geometry(model):
         views = {}
@@ -414,12 +440,18 @@ def compare_pages(engine):
     views, = engine.llm.apply_model(geometry)
     first = {}
     for name, (addr, shape, stride) in views.items():
-        if addr in first:
-            print("NATIVE ALIAS", first[addr], name, flush=True)
         first[addr] = name
         if ".layers.2." in name:
             print("NATIVE VIEW", name, shape, stride, flush=True)
     print("NATIVE VIEWS", len(views), len(first), flush=True)
+    _compare_positions(engine, f"shared-{rank}")
+    compact = bool(rank % 2)
+    for all_layers in (False, True):
+        mode = ("all" if all_layers else "long") + ("-compact" if compact else "-strided")
+        torch.npu.synchronize()
+        count, = engine.llm.apply_model(lambda m: _separate_pages(m, compact=compact, all_layers=all_layers))
+        print("NATIVE PRIVATE", mode, count, flush=True)
+        _compare_positions(engine, mode)
 
 
 def probe(meta: Path, pages=False) -> None:
@@ -452,7 +484,7 @@ def probe(meta: Path, pages=False) -> None:
                 elif "embed_tokens.weight" in name or (".self_attn." in name and param.ndim == 2):
                     param.normal_(0, 0.01)
             engine = NativeEngine(meta, None, None, actor, rank, capacity=384)
-            compare_pages(engine)
+            compare_pages(engine, rank)
             engine.release()
             return
         # Distinguish a group-wise transpose from a reshape even with synthetic weights.
