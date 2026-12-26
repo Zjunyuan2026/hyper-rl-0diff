@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Offline checks for the native EP adapter and immutable Engram rows."""
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -24,7 +25,7 @@ from unittest.mock import Mock, call, patch
 
 import torch
 
-from ds41_native import LayerTrace, LocalExperts, Rows, _causal_indices, _read_pages, _separate_pages
+from ds41_native import DecodeGraph, LayerTrace, LocalExperts, Rows, _causal_indices, _read_pages, _separate_pages
 from ds41_native import _check_continuous, _device_rows, _single_query, check_attention_branches
 from ds41_native import _validate_decode, native_config, preserve_cache_pages
 from ds41_native import release_weights, transfer
@@ -42,6 +43,40 @@ class _Lookup:
 
 class TestNative(unittest.TestCase):
     """Verify the lookup history and the weight lifetime separately from NPU generation."""
+
+    @torch.no_grad()
+    def test_graph_inputs_and_lifetime(self):
+        npu = Mock()
+        npu.stream.return_value = nullcontext()
+        graph = DecodeGraph(Mock(), verify=True)
+        with torch.device("meta"):
+            layer = LocalExperts(None, num_experts=384, top_k=6, scoring_func="sqrtsoftplus",
+                                 shared_experts=torch.nn.Identity(), gate=None, hash_indices_table=None,
+                                 swiglu_limit=10, routed_scaling_factor=1.5)
+        layer.decode_graph = graph
+        layer._flash_version = 0
+        project = lambda x, y: (x + y,)
+        x = torch.ones(1, 3)
+        with patch.object(torch, "npu", npu, create=True):
+            def replay():
+                graph.outputs[0].copy_(project(*graph.inputs)[0])
+
+            handle = npu.NPUGraph.return_value
+            handle.replay.side_effect = replay
+            graph.run(project, x, x)
+            out, = graph.run(project, x, x * 4)
+            torch.testing.assert_close(out, x * 5)
+            self.assertEqual(graph.replays, 2)
+            handle.capture_begin.assert_called_once()
+            handle.capture_end.assert_called_once()
+            with self.assertRaisesRegex(RuntimeError, "input changed"):
+                graph.run(project, x.double(), x)
+            with self.assertRaisesRegex(RuntimeError, "Release captured"):
+                transfer(layer, None, 1)
+            release_weights(layer)
+            handle.reset.assert_called_once()
+            self.assertIsNone(layer.decode_graph)
+            self.assertIsNone(graph.outputs)
 
     def test_native_decode_gate(self):
         reports = {n: dict(coverage=[True, True], op_vs_ref=[0.999999, 1.]) for n in (76, 77, 130)}

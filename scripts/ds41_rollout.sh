@@ -28,6 +28,16 @@ meta=${META:-results/flash-meta-KyPa0O}
 zone=${ZONE:-production}
 minutes=${MINUTES:-55}
 train_flags=()
+graph_flags=()
+case "${DS41_MOE_GRAPH-0}" in
+    0) ;;
+    1) graph_flags+=(--moe-graph) ;;
+    *) echo 'DS41_MOE_GRAPH must be 0 or 1' >&2; exit 2 ;;
+esac
+if [[ "$action" == check-attention && ${#graph_flags[@]} -gt 0 ]]; then
+    echo 'Use check-native for MoE graph verification' >&2
+    exit 2
+fi
 case "${DS41_PAGED_OPP:-0}" in
     0) ;;
     1) train_flags+=(--paged-opp) ;;
@@ -61,11 +71,14 @@ if [[ "$action" == check-attention || "$action" == check-native ]]; then
     relative=$(python -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve().relative_to(pathlib.Path.cwd()))' "$meta")
     pod=${AUDIT_POD:-zhangjunyuan-hyper-rl-0diff-master-0}
     sudo kubectl exec -n "$namespace" "$pod" -- env DS41_PAGED_OPP="${DS41_PAGED_OPP:-0}" bash -c \
-        'cd /repo && source scripts/ds41_hp_env.sh && exec timeout -k 8s 210s torchrun --standalone --nproc-per-node=2 ds41_native.py "$1" "$2"' \
-        check "/repo/$relative" "$probe" 2>&1 | tee -a "$log"
+        'cd /repo && source scripts/ds41_hp_env.sh && exec timeout -k 8s 240s torchrun --standalone --nproc-per-node=2 ds41_native.py "$@"' \
+        check "/repo/$relative" "$probe" "${graph_flags[@]}" 2>&1 | tee -a "$log"
     for rank in 0 1; do
         if [[ "$action" == check-native ]]; then
             grep -qx "PASS native decode rank=$rank" "$log" || exit 1
+            if (( ${#graph_flags[@]} )); then
+                grep -qx "PASS native MoE graph rank=$rank" "$log" || exit 1
+            fi
         fi
         for ratio in 1 2; do
             grep -qE "^PASS native KV visibility rank=$rank heads=[0-9]+ ratio=$ratio$" "$log" || exit 1
@@ -85,7 +98,8 @@ if [[ "$action" == train ]]; then
     fi
 fi
 date | tee -a "$log"
-python -u -B ds41_16n.py "$action" --native --full-rollout "${train_flags[@]}" --template "$template" --zone "$zone" \
+python -u -B ds41_16n.py "$action" --native --full-rollout "${train_flags[@]}" "${graph_flags[@]}" \
+    --template "$template" --zone "$zone" \
     --model "$model" --data "$data" --meta "$meta" --minutes "$minutes" 2>&1 | tee -a "$log"
 if [[ "$action" == train-check ]]; then exit 0; fi
 job=$(grep -m1 -oE 'ds41-grpo-[0-9a-f]{16}' "$log")

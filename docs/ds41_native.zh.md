@@ -24,6 +24,18 @@ DS41_PAGED_OPP=1 DS41_OFFLOAD_LAYERS=12 bash scripts/ds41_rollout.sh
 
 省略 `DS41_PAGED_OPP=1` 会继续使用旧训练包，该配置在 A3 上出现过原生解码偏差。新包仅用于显式选择的原生作业。`train --vllm` 的短回答 0diff 基线仍使用原包。
 
+### 可选的单 token MoE 局部 ACL 图
+
+`DS41_MOE_GRAPH=1` 在原生 vLLM 解码器的 40 层中捕获共享专家和路由打分、TopK 及权重归一化。
+vLLM 外层保持 `enforce_eager=True`，多 token 预填充、注意力、主机 Engram 查询和动态 EP128 分派仍逐算子执行。
+图和输入输出缓冲区额外占用显存。每轮释放推理权重前先同步并销毁图，发布后首次单 token 解码重新捕获并与普通执行结果逐值核对。
+`FLASH moe_graph` 记录当前版本、各层最少回放次数和当前显存。正式运行前可用已有开发容器检查两次权重版本的图回放。该检查使用合成参数，不覆盖跨节点 EP 通信。
+
+```bash
+DS41_PAGED_OPP=1 DS41_MOE_GRAPH=1 bash scripts/ds41_rollout.sh check-native
+DS41_PAGED_OPP=1 DS41_MOE_GRAPH=1 DS41_OFFLOAD_LAYERS=12 bash scripts/ds41_rollout.sh
+```
+
 只检查输入和服务端模板可执行 `DS41_PAGED_OPP=1 bash scripts/ds41_rollout.sh train-check`。换环境时可在命令前指定 `MODEL`、`DATA`、`META`、`TEMPLATE`、`ZONE`、`MINUTES` 和 `AUDIT_POD`。默认监控上限 55 分钟，另计回收和审计耗时。管理机缺少 PyArrow 或 tokenizers 时，脚本使用已有开发 Pod 的 `/repo` 只读复算，要求该 Pod 能读到同一仓库及其下的元数据。脚本不会新建或删除开发 Pod。
 
 每批使用 32 道 GSM8K 训练题，每题采样 8 条回答。提示要求逐步求解并用 `#### NUMBER` 结束，最多 128 个提示 token 和 256 个新 token。为保持 EP 集合通信次数一致，各 rank 执行相同长度的生成，回答和训练动作只保留到首个 EOS（含 EOS）。没有 EOS 时保留 256 个新 token，可能截断解题过程。全批奖励无组内差异时跳过该批，最多尝试八批，必须完成两次有效更新。

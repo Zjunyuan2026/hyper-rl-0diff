@@ -120,7 +120,7 @@ class TestInputs(unittest.TestCase):
             args = ["launcher", "train-check", "--model", str(model), "--data", str(data), "--meta", str(root),
                     "--template", str(template), "--native", "--full-rollout"]
             for flags, layers in (([], 40), (["--no-activation-offload"], 0), (["--offload-layers", "0"], 0),
-                                  (["--offload-layers", "12"], 12), (["--offload-layers", "40"], 40)):
+                                  (["--offload-layers", "12", "--moe-graph"], 12), (["--offload-layers", "40"], 40)):
                 with patch.object(launcher, "ROOT", root), patch.object(sys, "argv", args + flags), \
                         patch.object(ds41_preflight, "checkpoint"), patch.object(ds41_preflight, "parquet"), \
                         patch.object(launcher, "prepare_training", return_value={}), \
@@ -131,6 +131,7 @@ class TestInputs(unittest.TestCase):
                 spec = json.loads(path.read_bytes())
                 self.assertIs(spec["activation_offload"], layers > 0)
                 self.assertEqual(spec["offload_layers"], layers)
+                self.assertIs(spec.get("moe_graph", False), "--moe-graph" in flags)
                 self.assertTrue(spec["full_rollout"] and spec["native"] and spec["vllm"])
             for flags in (["--offload-layers", "-1"], ["--offload-layers", "41"],
                           ["--no-activation-offload", "--offload-layers", "12"]):

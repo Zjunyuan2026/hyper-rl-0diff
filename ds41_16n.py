@@ -319,6 +319,7 @@ def main():
     parser.add_argument("--vllm", action="store_true", help="Independent vLLM, rank-local publication, short responses")
     parser.add_argument("--native", action="store_true", help="Native Ascend V4.1 forward, measure logprob drift")
     parser.add_argument("--paged-opp", action="store_true", help="Use the private combined train-paged OPP")
+    parser.add_argument("--moe-graph", action="store_true", help="Capture shared MLP and router for native decode")
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--no-activation-offload", dest="offload_layers", action="store_const", const=0,
                          help="Keep HP saved activations on the NPU during full native rollouts")
@@ -337,6 +338,8 @@ def main():
         parser.error("--native requires train or train-check and excludes --vllm")
     if args.full_rollout and not args.native:
         parser.error("--full-rollout requires --native")
+    if args.moe_graph and not args.full_rollout:
+        parser.error("--moe-graph requires --full-rollout")
     if args.offload_layers is not None and (not args.full_rollout or not 0 <= args.offload_layers <= 40):
         parser.error("Activation offload settings require --full-rollout and a layer count in [0, 40]")
     if args.paged_opp and not args.native:
@@ -376,6 +379,9 @@ def main():
             print("Native CSA metadata package: train_smla_paged", flush=True)
         if args.full_rollout:
             layers = 40 if args.offload_layers is None else args.offload_layers
+            if args.moe_graph:
+                config["moe_graph"] = True
+                print("Native ACL graph: single-token shared MLP and router", flush=True)
             config.update(full_rollout=True, prompt_format="miles_chat",
                           activation_offload=layers > 0, offload_layers=layers)
             print(f"HP activation offload={layers}/40 layers, AdamW on CPU", flush=True)

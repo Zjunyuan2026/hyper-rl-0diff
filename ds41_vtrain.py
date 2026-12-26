@@ -112,6 +112,9 @@ def run(path, rank, device, expected, world, ep, pair):
     spec = json.loads(path.read_bytes())
     native = spec.get("native", False)
     full = spec.get("full_rollout", False)
+    moe_graph = spec.get("moe_graph", False)
+    if not isinstance(moe_graph, bool) or (moe_graph and not full):
+        raise ValueError("MoE decode graphs require full native rollouts")
     activation_offload = spec.get("activation_offload", True)
     offload_layers = spec.get("offload_layers", 40 if activation_offload else 0)
     if (type(offload_layers) is not int or not 0 <= offload_layers <= 40
@@ -146,7 +149,8 @@ def run(path, rank, device, expected, world, ep, pair):
         if spec.get("paged_opp"):
             from ds41_native import check_attention_branches
             check_attention_branches(meta, device, rank)
-        engine = NativeEngine(meta, Path(spec["stage"]), ep, actor, rank, capacity=max(256, width))
+        engine = NativeEngine(meta, Path(spec["stage"]), ep, actor, rank, capacity=max(256, width),
+                              moe_graph=moe_graph)
         status("native_decoder", implementation=engine.implementation, layers=40, experts=384)
     else:
         engine = Engine(json.loads((meta / "config.json").read_bytes()), WIDTH,
@@ -157,6 +161,11 @@ def run(path, rank, device, expected, world, ep, pair):
 
     def sample(prompt, row, seed, count, phase):
         ids, lp = generate_actions(engine, prompt, count, seed)
+        if moe_graph:
+            stats = engine.graph_stats()
+            if stats["batch_replays"] < count - 1:
+                raise RuntimeError(f"Missing native MoE graph replays: {stats}")
+            status("moe_graph", phase=phase, **stats)
         if full:
             lengths = torch.tensor([len(ids), int(ids[-1] == 1), int(len(ids) > 1),
                                     int(not torch.isfinite(lp).all())], device=device, dtype=torch.int32)
@@ -298,6 +307,8 @@ def run(path, rank, device, expected, world, ep, pair):
                           optimizer_s=updated-backward_done, publish_check_s=checked-updated)
             if full:
                 report.update(activation_offload=activation_offload, offload_layers=offload_layers)
+                if moe_graph:
+                    report["moe_graph"] = True
                 status("timing", version=opt.version, release_s=released-generated,
                        forward_loss_s=forward_done-released, backward_s=gradients_ready-forward_done,
                        record_cleanup_s=backward_done-gradients_ready, publish_s=published-updated,

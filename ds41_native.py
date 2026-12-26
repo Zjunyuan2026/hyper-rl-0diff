@@ -35,6 +35,53 @@ from torch.nn import functional as F
 from ds41_vengine import Engine
 
 
+class DecodeGraph:
+    """Single-token shared expert and gate, scoped to one layer and one weight version."""
+
+    def __init__(self, stream, verify=False):
+        self.stream = stream
+        self.verify = verify
+        self.graph = None
+        self.inputs = self.outputs = None
+        self.replays = 0
+
+    def run(self, project, hidden, router):
+        if torch.is_grad_enabled():
+            raise RuntimeError("Decode graphs are inference only")
+        first = self.graph is None
+        if first:
+            self.inputs = (hidden.clone(), router.clone())
+            self.graph = torch.npu.NPUGraph()
+            torch.npu.current_stream().synchronize()
+            with torch.npu.stream(self.stream):
+                expected = project(*self.inputs)
+                self.stream.synchronize()
+                # Reuse the capture stream without emptying the allocator cache at every layer.
+                self.graph.capture_begin()
+                try:
+                    self.outputs = project(*self.inputs)
+                finally:
+                    self.graph.capture_end()
+        else:
+            for buf, x in zip(self.inputs, (hidden, router)):
+                if buf.shape != x.shape or buf.dtype != x.dtype or buf.device != x.device:
+                    raise RuntimeError("Native decode graph input changed")
+                buf.copy_(x)
+        if not first and self.verify:
+            expected = project(hidden, router)
+        self.graph.replay()
+        self.replays += 1
+        if (first or self.verify) and not all(torch.equal(a, b) for a, b in zip(self.outputs, expected, strict=True)):
+            raise RuntimeError("Native MoE graph differs from eager projection")
+        return self.outputs
+
+    def clear(self):
+        if self.graph is not None:
+            self.graph.reset()
+        self.graph = self.inputs = self.outputs = None
+        self.replays = 0
+
+
 class LocalExperts(nn.Module):
     """Only the routed experts are sharded outside vLLM's singleton default group."""
 
@@ -51,6 +98,7 @@ class LocalExperts(nn.Module):
         self.scale = options["routed_scaling_factor"]
         # Avoid registering the native gate and shared MLP twice.
         self.refs = (options["gate"], options["shared_experts"])
+        self.decode_graph = None
         self.gate_up_proj = nn.Parameter(torch.empty(3, 4608, 5120, dtype=torch.bfloat16), requires_grad=False)
         self.down_proj = nn.Parameter(torch.empty(3, 5120, 2304, dtype=torch.bfloat16), requires_grad=False)
 
@@ -62,19 +110,46 @@ class LocalExperts(nn.Module):
             out.append(F.linear(value, self.down_proj[i]))
         return torch.cat(out)
 
-    def forward(self, hidden_states, router_logits, input_ids=None):
-        from ds41_experts import route
-
+    def project(self, hidden_states, router_logits):
         gate, shared = self.refs
         shared_out = shared(hidden_states)
-        if self.group is None:
-            return shared_out
         score = F.softplus(F.linear(router_logits.float(), gate.weight.float())).sqrt()
         ids = (score + gate.e_score_correction_bias).topk(6, dim=-1).indices
         w = score.gather(1, ids)
         w = w / w.sum(-1, keepdim=True)
+        return shared_out, ids, w
+
+    def forward(self, hidden_states, router_logits, input_ids=None):
+        from ds41_experts import route
+
+        if self.decode_graph is not None and hidden_states.size(0) == 1:
+            shared_out, ids, w = self.decode_graph.run(self.project, hidden_states, router_logits)
+            if self.group is None:
+                return shared_out.clone()
+        elif self.group is None:
+            return self.refs[1](hidden_states)
+        else:
+            shared_out, ids, w = self.project(hidden_states, router_logits)
         y = route(hidden_states, ids, 3, self.group, self.compute)
         return (shared_out.float() + self.scale * (y.float() * w[..., None]).sum(1)).to(hidden_states.dtype)
+
+
+def _enable_graphs(model):
+    layers = [m for m in model.modules() if isinstance(m, LocalExperts)]
+    if len(layers) != 40 or any(m.decode_graph is not None for m in layers):
+        raise RuntimeError("Expected 40 native MoE layers without active graphs")
+    stream = torch.npu.Stream()
+    for layer in layers:
+        layer.decode_graph = DecodeGraph(stream, verify=layer.group is None)
+    return model._flash_version
+
+
+def _graph_stats(model):
+    graphs = [m.decode_graph for m in model.modules() if isinstance(m, LocalExperts)]
+    if len(graphs) != 40 or any(g is None or not g.replays for g in graphs):
+        raise RuntimeError("Incomplete native MoE graph replay")
+    return dict(version=model._flash_version, layers=len(graphs), min_replays=min(g.replays for g in graphs),
+                allocated_gib=torch.npu.memory_allocated() / 2**30, reserved_gib=torch.npu.memory_reserved() / 2**30)
 
 
 class Rows:
@@ -156,6 +231,8 @@ def native_layout(key, value, target):
 @torch.no_grad()
 def transfer(model: nn.Module, actor: nn.Module, version: int) -> int:
     """Republish into the original native parameters and check every copied slice."""
+    if any(isinstance(m, LocalExperts) and m.decode_graph is not None for m in model.modules()):
+        raise RuntimeError("Release captured MoE graphs before publishing")
     dest = dict(model.named_parameters())
     src = sources(actor)
     expected = {key.removesuffix("_fp32") for key in dest}
@@ -183,6 +260,10 @@ def transfer(model: nn.Module, actor: nn.Module, version: int) -> int:
 
 @torch.no_grad()
 def release_weights(model: nn.Module) -> int:
+    for module in model.modules():
+        if isinstance(module, LocalExperts) and module.decode_graph is not None:
+            module.decode_graph.clear()
+            module.decode_graph = None
     model._flash_shapes = {}
     for name, param in model.named_parameters():
         model._flash_shapes[name] = (param.dtype, param.shape)
@@ -340,7 +421,7 @@ def native_config(flat: dict) -> dict:
 
 
 class NativeEngine(Engine):
-    def __init__(self, meta, stage, group, actor, rank, *, capacity=256):
+    def __init__(self, meta, stage, group, actor, rank, *, capacity=256, moe_graph=False):
         from safetensors.torch import save_file
         from vllm import LLM
         from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
@@ -370,6 +451,21 @@ class NativeEngine(Engine):
             raise RuntimeError(f"Wrong native implementation {name}")
         self.implementation = name[0]
         self.version = 0
+        self.moe_graph = moe_graph
+        self._prepare_decode()
+
+    def _prepare_decode(self):
+        self._last_replays = 0
+        if self.moe_graph and self.llm.apply_model(_enable_graphs) != [self.version]:
+            raise RuntimeError("Wrong version for native MoE capture")
+
+    def graph_stats(self):
+        stats, = self.llm.apply_model(_graph_stats)
+        if stats["version"] != self.version:
+            raise RuntimeError("Stale native MoE graph version")
+        stats["batch_replays"] = stats["min_replays"] - self._last_replays
+        self._last_replays = stats["min_replays"]
+        return stats
 
     def release(self):
         torch.npu.synchronize()
@@ -382,6 +478,7 @@ class NativeEngine(Engine):
         if version != self.version + 1 or self.llm.apply_model(lambda m: transfer(m, actor, version)) != [964]:
             raise RuntimeError("Invalid native publication")
         self.version = version
+        self._prepare_decode()
         return 964
 
 
@@ -640,11 +737,14 @@ def check_attention_branches(meta: Path, device: torch.device, rank: int) -> Non
         print(f"PASS native KV visibility rank={rank} heads={heads} ratio={ratio}", flush=True)
 
 
-def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=False, validate=False) -> None:
+def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=False, validate=False,
+          moe_graph=False) -> None:
     """Exercise native layout on a single Die. Synthetic values never enter the real job."""
     from ds41_vrun import initialize
     import os
     rank, device, *_ = initialize(inference_probe=compare_opp and os.environ["LOCAL_RANK"] == "1")
+    if moe_graph and not validate:
+        raise ValueError("Use --check-native to test decode graphs")
     if validate and (pages or attention or compare_opp):
         raise ValueError("Native verification requires the unmodified combined environment")
     if branches or validate:
@@ -682,12 +782,28 @@ def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=
                     param.fill_(1)
                 elif "embed_tokens.weight" in name or (".self_attn." in name and param.ndim == 2):
                     param.normal_(0, 0.01)
-            engine = NativeEngine(meta, None, None, actor, rank, capacity=384)
+                elif moe_graph and name.endswith(".mlp.gate.weight"):
+                    param.normal_(0, 0.01)
+            engine = NativeEngine(meta, None, None, actor, rank, capacity=384, moe_graph=moe_graph)
             if attention or compare_opp or validate:
                 _compare_attention(engine, rank, compare_opp, validate=validate)
             else:
                 compare_pages(engine, rank)
+            if moe_graph:
+                print("NATIVE GRAPH", rank, engine.graph_stats(), flush=True)
+                engine.release()
+                for name, param in actor.named_parameters():
+                    if name.endswith(".mlp.gate.weight"):
+                        param.neg_()
+                engine.publish(actor, 1)
+                engine.generate([0, 42, 101], 4, 42)
+                stats = engine.graph_stats()
+                print("NATIVE GRAPH", rank, stats, flush=True)
+                if stats["min_replays"] < 2:
+                    raise RuntimeError("Expected multiple replays after publishing")
             engine.release()
+            if moe_graph:
+                print(f"PASS native MoE graph rank={rank}", flush=True)
             return
         # Distinguish a group-wise transpose from a reshape even with synthetic weights.
         projection = actor.model.layers[0].self_attn.o_a_proj.weight
@@ -714,4 +830,5 @@ def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=
 if __name__ == "__main__":
     probe(Path(sys.argv[1]), pages="--compare-pages" in sys.argv[2:],
           attention="--compare-attention" in sys.argv[2:], compare_opp=compare_opp,
-          branches="--check-branches" in sys.argv[2:], validate="--check-native" in sys.argv[2:])
+          branches="--check-branches" in sys.argv[2:], validate="--check-native" in sys.argv[2:],
+          moe_graph="--moe-graph" in sys.argv[2:])
