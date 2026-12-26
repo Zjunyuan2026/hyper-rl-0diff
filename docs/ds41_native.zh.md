@@ -14,6 +14,8 @@ bash scripts/ds41_rollout.sh
 
 每批使用 32 道 GSM8K 训练题，每题采样 8 条回答。提示要求逐步求解并用 `#### NUMBER` 结束，最多 128 个提示 token 和 256 个新 token。为保持 EP 集合通信次数一致，各 rank 执行相同长度的生成，回答和训练动作只保留到首个 EOS（含 EOS）。没有 EOS 时保留 256 个新 token，可能截断解题过程。全批奖励无组内差异时跳过该批，最多尝试八批，必须完成两次有效更新。
 
+从 `69eb8f6` 起，完整回答使用 Miles 单轮聊天格式，等价于在给定的 `chat_template.jinja` 里设置 `add_generation_prompt=True` 和 `enable_thinking=False`。这种设置把 256 个新 token 留给可见的解题过程和答案。对话以 `<｜Assistant｜></think>` 结尾，`FLASH prompt` 应显示 `[128804, 128822]`。旧版完整回答和短回答实验均未附加第二个控制 token，复核旧记录时仍使用当时的格式。采样参数为 temperature 1、top_p 1。
+
 完整回答入口会记录 `FLASH cache_pages`。当 V4.1 注意力的缓存规格页大于引擎配置的算子块时，元数据构造器按规格页计算槽位，避免压缩缓存的页号和页内偏移被缩小的块长改变。该调整只在当前推理进程生效。若两者相同，原有页长保持不变。
 
 首次有效更新前，`FLASH layer_cos` 比较 rank 0 在同一题、同一批 token 上的原生推理与 HP 训练前向。每个注意力或 MLP 子层对应一对输入和输出余弦相似度。位置 0 是预测首个动作的提示末尾，位置 1 是预测第二个动作的首个增量解码位置。若首个动作就是 EOS，则只比较位置 0。该抽查用于定位偏差，不能代表整个批次。
@@ -65,6 +67,16 @@ source scripts/ds41_hp_env.sh && timeout -k 10s 180s torchrun --standalone --npr
 探针与正式任务都会在导入 PyTorch 前将镜像中的 vLLM 自定义算子路径追加到训练算子路径之后。这让 CANN 能在首次初始化时发现 A3 的 `HcPre`，同时保留 HP 连续注意力的优先级。环境修改只影响当前进程。如果报 `aclnnHcPre`，检查 `FLASH continuous API ready` 中的路径和 `ascend910_93` 下的内核及配置。
 
 每个探针进程使用合成权重和占位查表，仅执行共享专家分支。初次加载后，vLLM 将 `wo_a` 从 `[8192, 4096]` 按 8 组打包为 `[8, 4096, 1024]`。探针检查非零标记从 `[1025, 7]` 映射到 `[1, 7, 1]`，释放权重后把标记从 1 改成 2，再发布并重新生成。两个进程均输出 `PASS native layout only` 且命令正常退出才算探针通过。它不验证真实 Miles 数值、跨机专家路由或 GRPO 更新。
+
+### 单独检查原生解码
+
+在开发容器的仓库根目录执行，`META` 与前一项探针一致。使用两颗空闲 Die，不提交训练作业。
+
+```bash
+source scripts/ds41_hp_env.sh && timeout -k 10s 190s torchrun --standalone --nproc-per-node=2 ds41_native.py "$META" --compare-pages
+```
+
+`NATIVE PAGE COMPARE` 使用固定合成投影，分别比较 75、76 和 129 个提示 token 后的增量解码与新请求整段预填充。两条路径使用相同的首个生成 token，输出选定层注意力输入和输出的余弦相似度。`NATIVE VIEW` 显示缓存形状和步幅，`NATIVE ALIAS` 提示多个视图的起始地址相同。共享 KV 源可能是预期设计，需结合层角色核对。此探针只用于诊断，不代表真实权重下的正确率。
 
 ## 复跑短回答与单独审计
 
