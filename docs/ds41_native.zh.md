@@ -1,8 +1,40 @@
 # Miles 原生 vLLM-Ascend 两步 GRPO 验证
 
-**16 机两步 GRPO 闭环已通过，训推 LogP 存在显著偏差。** 实测提交为 `a89aa80247958897189256092454e312823e8b66`。使用 `train --native` 运行原生 vLLM-Ascend 文本解码器，使用 `--vllm` 则运行 [HP 前向的 0diff 基线](ds41_16n_0diff.zh.md)。两种入口共用 Miles 权重、元数据、训练算子包和 16 机模板。
+使用原生 vLLM-Ascend 文本解码器做两次 GRPO 更新。完整回答入口和短回答入口共用 Miles 权重、元数据、训练算子包和 16 机模板。若要严格检查逐位一致性，另见 [HP 前向的 0diff 基线](ds41_16n_0diff.zh.md)。
 
-## 2026-12-26 A3 验证记录
+## 一条命令运行完整回答
+
+在已经准备好 Miles、GSM8K、元数据和作业模板的管理机上，从仓库根目录执行。默认申请 16 台 A3，训练和推理共用 256 个 Die。运行期间保持终端开启，并保持工作树不变。
+
+```bash
+bash scripts/ds41_rollout.sh
+```
+
+只检查输入和服务端模板可执行 `bash scripts/ds41_rollout.sh train-check`。换环境时可在命令前指定 `MODEL`、`DATA`、`META`、`TEMPLATE`、`ZONE`、`MINUTES` 和 `AUDIT_POD`。默认监控上限 55 分钟，另计回收和审计耗时。管理机缺少 PyArrow 或 tokenizers 时，脚本使用已有开发 Pod 的 `/repo` 只读复算，要求该 Pod 能读到同一仓库及其下的元数据。脚本不会新建或删除开发 Pod。
+
+每批使用 32 道 GSM8K 训练题，每题采样 8 条回答。提示要求逐步求解并用 `#### NUMBER` 结束，最多 128 个提示 token 和 256 个新 token。为保持 EP 集合通信次数一致，各 rank 执行相同长度的生成，回答和训练动作只保留到首个 EOS（含 EOS）。没有 EOS 时保留 256 个新 token，可能截断解题过程。全批奖励无组内差异时跳过该批，最多尝试八批，必须完成两次有效更新。
+
+完整回答入口会记录 `FLASH cache_pages`。当 V4.1 注意力的缓存规格页大于引擎配置的算子块时，元数据构造器按规格页计算槽位，避免压缩缓存的页号和页内偏移被缩小的块长改变。该调整只在当前推理进程生效。若两者相同，原有页长保持不变。
+
+| 查看位置 | 内容 |
+| --- | --- |
+| 终端和启动时打印的 `logs/ds41-rollout-*` | `FLASH decode` 每 32 个解码位置报告进度，`FLASH generation` 汇总有效长度、EOS 和达到上限的数量，`FLASH sample` 打印 rank 0 的题目与回答。 |
+| `results/<任务名>/runs/probe/node0.log` | `train` 为训练采样，`post_publish` 为每次同步后用同题、同种子重新生成。版本 1 还会在下一批新题上采样。 |
+| `results/<任务名>/step-{1,2}-rank-*.json` | 512 条用于更新的回答，包括提示、动作 ID、回答文本、采样与训练 LogP、奖励和优势。 |
+| `results/<任务名>/post-{1,2}-rank-*.json` | 两次发布后的 512 条独立验证回答，包含新策略版本、回答文本、动作 ID 与采样 LogP。它们不参与梯度更新。 |
+| `results/<任务名>/steps.json` | 两次更新的梯度范数、权重变更计数、LogP 偏差与分段用时。完整回答模式的 `publish_check_s` 包含再次生成的时间。 |
+
+启动器在完成、超时或捕获中断时检查任务 UID 并回收。成功时应看到 `No matching Pods remain`、两个版本的 `post-publication rollout`、`512 recomputed rewards` 和最后的 `PASS two native GRPO updates, full rollouts and cleanup`。缺少最后一行时，按下文用结果目录复查资源和审计。日志保留在管理机，模型更新仅在本次进程内有效。
+
+将 `D` 设为本次结果目录，可在回收后离线对照同一问题在更新前后的回答。末尾两个数字分别指定第几步（1 或 2）和 rank（0 到 255）。
+
+```bash
+python -B -c 'import json,sys,pathlib; d,s,r=sys.argv[1:]; a,b=[json.loads((pathlib.Path(d)/f"{k}-{s}-rank-{r}.json").read_bytes()) for k in ("step","post")]; print("row",a["row"],"reward",a["reward"]); [print("version",x["version"],"tokens",len(x["sampled"]),x["response"],sep="\n") for x in (a,b)]' "$D" 1 0
+```
+
+## 2026-12-26 A3 短回答验证记录
+
+短回答实测提交为 `a89aa80247958897189256092454e312823e8b66`。
 
 | 范围 | 实测结果 |
 | --- | --- |
@@ -32,7 +64,7 @@ source scripts/ds41_hp_env.sh && timeout -k 10s 180s torchrun --standalone --npr
 
 每个探针进程使用合成权重和占位查表，仅执行共享专家分支。初次加载后，vLLM 将 `wo_a` 从 `[8192, 4096]` 按 8 组打包为 `[8, 4096, 1024]`。探针检查非零标记从 `[1025, 7]` 映射到 `[1, 7, 1]`，释放权重后把标记从 1 改成 2，再发布并重新生成。两个进程均输出 `PASS native layout only` 且命令正常退出才算探针通过。它不验证真实 Miles 数值、跨机专家路由或 GRPO 更新。
 
-## 复跑与验证
+## 复跑短回答与单独审计
 
 先按基线文档准备模板、元数据和模型。管理机使用已验证的代码或其兼容后续版本。下列 Bash 命令每行可单独复制，先在仓库根目录按实际情况替换元数据目录和调度区域。时间限制是资源保护上限。
 

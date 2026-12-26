@@ -38,6 +38,23 @@ def _template(root: Path) -> dict:
 class TestInputs(unittest.TestCase):
     """No Kubernetes credentials or accelerator dependencies are used."""
 
+    def test_response_is_printed_once_without_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as folder, patch("builtins.print") as emit:
+            root = Path(folder)
+            logs = root / "runs/probe"
+            logs.mkdir(parents=True)
+            line = "FLASH sample " + json.dumps(dict(response="answer " * 150 + "#### 120"))
+            path = logs / "node0.log"
+            path.write_bytes(line.encode())
+            offsets = {}
+            launcher._read_node_logs(root, offsets)
+            emit.assert_not_called()
+            with path.open("ab") as stream:
+                stream.write(b"\n")
+            launcher._read_node_logs(root, offsets)
+            launcher._read_node_logs(root, offsets)
+            emit.assert_called_once_with(line, flush=True)
+
     def test_worker_failure_while_other_nodes_are_running(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

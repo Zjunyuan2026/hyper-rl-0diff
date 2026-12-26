@@ -88,7 +88,8 @@ def run(path, rank, device, expected, world, ep, pair):
     status("loading", world=256, ep=128, engine=backend)
     actor = load(*model_args)
     opt = ShardedAdam(actor, pair, world_group=world)
-    tok, entries = dataset(meta) if full else short_data(meta)
+    trials = 8 if full else 4
+    tok, entries = dataset(meta, count=trials * 32) if full else short_data(meta)
     dist.barrier(group=world)
     actor_bytes = torch.npu.memory_allocated()
     status("starting_vllm", allocated_gib=actor_bytes / 2**30)
@@ -120,7 +121,7 @@ def run(path, rank, device, expected, world, ep, pair):
                        response=tok.decode(ids, skip_special_tokens=True))
         return ids, lp
 
-    for trial in range(4):
+    for trial in range(trials):
         version = opt.version
         if version == 2:
             break

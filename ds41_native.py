@@ -13,6 +13,8 @@
 # limitations under the License.
 # ============================================================================
 """Native Ascend V4.1 paged decoder with explicit TP1 expert exchange and host row access."""
+from copy import copy
+from functools import wraps
 import gc
 import json
 from pathlib import Path
@@ -186,12 +188,43 @@ def release_weights(model: nn.Module) -> int:
     return model._flash_version
 
 
-def install(meta, stage, group, actor, *, progress=False):
+def preserve_cache_pages(builder, *, log=False):
+    """Keep a kernel tile size from shrinking the page used by the V4.1 slot mapping."""
+    original = builder.__init__
+    if getattr(original, "_flash_pages", False):
+        return
+    seen = set()
+
+    @wraps(original)
+    def init(self, kv_cache_spec, layer_names, vllm_config, *args, **kwargs):
+        if getattr(kv_cache_spec, "model_version", None) == "deepseek_v41":
+            page = kv_cache_spec.block_size
+            tile = vllm_config.cache_config.block_size
+            if log and (page, tile) not in seen:
+                seen.add((page, tile))
+                print("FLASH cache_pages", json.dumps(dict(spec=page, configured=tile, effective=max(page, tile))),
+                      flush=True)
+            if page > tile:
+                # Do not mutate the shared engine or a spec used by other cache groups.
+                vllm_config = copy(vllm_config)
+                vllm_config.cache_config = copy(vllm_config.cache_config)
+                vllm_config.cache_config.block_size = page
+        original(self, kv_cache_spec, layer_names, vllm_config, *args, **kwargs)
+
+    init._flash_pages = True
+    builder.__init__ = init
+
+
+def install(meta, stage, group, actor, *, progress=False, full=False):
     """Use the vendor decoder and attention unchanged, with shard-aware loading and lookup."""
     from vllm import ModelRegistry
     from vllm.plugins import load_general_plugins
     load_general_plugins()
     from vllm_ascend.models.deepseek_v41 import model as native
+
+    if full:
+        from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+        preserve_cache_pages(AscendDSAV41MetadataBuilder, log=progress)
 
     rows = Rows(meta, stage)
     native.FusedMoEFactory = lambda **options: LocalExperts(group, **options)
@@ -256,7 +289,7 @@ class NativeEngine(Engine):
         for name in ("tokenizer.json", "tokenizer_config.json"):
             (folder / name).symlink_to((meta / name).resolve())
         save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
-        cls = install(meta, stage, group, actor, progress=capacity > 256 and rank == 0)
+        cls = install(meta, stage, group, actor, progress=capacity > 256 and rank == 0, full=capacity > 256)
         self.llm = LLM(model=str(folder), tokenizer=str(folder), skip_tokenizer_init=False,
                        dtype="bfloat16", enforce_eager=True, language_model_only=True,
                        max_model_len=capacity, tensor_parallel_size=1, max_num_seqs=1, block_size=128,

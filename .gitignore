@@ -114,6 +114,7 @@ issue_hsdp_prefetch/
 
 *.egg-info/
 .validation/
+/logs/ds41-rollout-*
 
 # Ship the pinned Hyper runtime; keep other local artifacts untracked.
 /.artifacts/*

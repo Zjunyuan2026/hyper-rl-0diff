@@ -38,7 +38,7 @@ def collect(value):
     return result.cpu().view(dist.get_world_size(), -1)
 
 
-def dataset(root):
+def dataset(root, *, count=128):
     import pyarrow.parquet as pq
     from tokenizers import Tokenizer
     from hyper_rl.algorithm.reward import extract_answer
@@ -57,9 +57,9 @@ def dataset(root):
         ids = [0] + tokenizer.encode("<｜User｜>" + prompt + "<｜Assistant｜>", add_special_tokens=False).ids
         if 1 < len(ids) <= WIDTH - LIMIT:
             entries.append((row, ids, truth))
-        if len(entries) == 128:
+        if len(entries) == count:
             break
-    if len(entries) < 128:
+    if len(entries) < count:
         raise ValueError("Insufficient eligible training examples")
     return tokenizer, entries
 

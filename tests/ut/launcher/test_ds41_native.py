@@ -17,12 +17,13 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import torch
 
-from ds41_native import LocalExperts, Rows, native_config, release_weights, transfer
+from ds41_native import LocalExperts, Rows, native_config, preserve_cache_pages, release_weights, transfer
 from ds41_vrun import configure_native_opp
 
 
@@ -37,6 +38,25 @@ class _Lookup:
 
 class TestNative(unittest.TestCase):
     """Verify the lookup history and the weight lifetime separately from NPU generation."""
+
+    def test_page_geometry(self):
+        class Builder:
+            def __init__(self, kv_cache_spec, layer_names, vllm_config, device, *, enabled):
+                self.page = vllm_config.cache_config.block_size
+                self.options = (device, enabled)
+
+        preserve_cache_pages(Builder)
+        preserve_cache_pages(Builder)
+        for name, spec, configured, expected in [
+                ("deepseek_v41", 128, 16, 128), ("deepseek_v41", 128, 128, 128),
+                ("deepseek_v41", 16, 128, 128), ("other", 128, 16, 16)]:
+            cfg = SimpleNamespace(cache_config=SimpleNamespace(block_size=configured))
+            layout = SimpleNamespace(block_size=spec, model_version=name)
+            result = Builder(layout, [], cfg, "npu", enabled=True)
+            self.assertEqual(result.page, expected)
+            self.assertEqual(result.options, ("npu", True))
+            self.assertEqual(cfg.cache_config.block_size, configured)
+            self.assertEqual(layout.block_size, spec)
 
     def test_native_opp_order(self):
         with patch.dict(os.environ, {"ASCEND_CUSTOM_OPP_PATH": "train:multi"}):

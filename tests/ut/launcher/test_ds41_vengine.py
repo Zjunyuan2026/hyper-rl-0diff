@@ -14,6 +14,7 @@
 # ============================================================================
 """Publication lifecycle checks with a small in-process inference replica."""
 import os
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -22,6 +23,31 @@ import torch
 
 import ds41_vengine as engine
 from ds41_vrun import _init_local_group
+
+
+class TestRollout(unittest.TestCase):
+    def test_fixed_ep_calls_and_effective_length(self):
+        """EOS shortens the scored answer without changing peer call counts."""
+        with patch.dict(sys.modules, ds41_hp_probe=Mock()):
+            from ds41_vtrain import generate_actions
+
+        for end in (0, 37, 255, None):
+            worker = Mock()
+            ids = [23] * 256
+            if end is not None:
+                ids[end] = 1
+            scores = -torch.arange(256, dtype=torch.float32)
+            worker.generate.return_value = ids, scores
+            answer, logp = generate_actions(worker, [0, 3], 256, 7)
+            worker.generate.assert_called_once_with([0, 3], 256, 7)
+            expected = 256 if end is None else end + 1
+            self.assertEqual(answer, ids[:expected])
+            self.assertTrue(torch.equal(logp, scores[:expected]))
+            self.assertNotEqual(logp.data_ptr(), scores.data_ptr())
+        for truncated in (([1], scores), (ids, scores[:-1])):
+            worker.generate.return_value = truncated
+            with self.assertRaisesRegex(RuntimeError, "Incomplete EP"):
+                generate_actions(worker, [0, 3], 256, 7)
 
 
 class TestLocalGroup(unittest.TestCase):
