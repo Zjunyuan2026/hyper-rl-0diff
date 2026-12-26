@@ -16,7 +16,9 @@
 
 import argparse
 import json
+import os
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -280,6 +282,31 @@ def prepare_training(job, directory, meta, minutes):
     return dict(model="/inputs/model", metadata=metadata, stage=stage, root=root)
 
 
+def check_paged_package(template):
+    """Validate the private OPP even when only the mounted container can traverse vendors/."""
+    package = Path(".validation/train_smla_paged/opp/vendors/custom_transformer")
+    files = [package / component for component in (
+        "bin/set_env.bash", "op_impl/cpu/aicpu_kernel/impl/libtransformer_aicpu_kernels.so")]
+    try:
+        for path in files:
+            info = (ROOT / path).stat()
+            if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                raise ValueError(f"Missing private train-paged component: {ROOT / path}")
+    except FileNotFoundError as error:
+        raise ValueError(f"Missing private train-paged component: {error.filename}") from error
+    except PermissionError:
+        namespace = json.loads(template.read_bytes())["metadata"]["namespace"]
+        pod = os.environ.get("AUDIT_POD") or "zhangjunyuan-hyper-rl-0diff-master-0"
+        verify = ('for f in "$@"; do test -f "$f" && test -s "$f" && test -r "$f" || '
+                  '{ echo "Unreadable: $f" >&2; exit 1; }; done')
+        try:
+            kube(namespace, "exec", pod, "--", "bash", "-c", verify, "check",
+                 *(f"/repo/{path.as_posix()}" for path in files))
+        except (subprocess.SubprocessError, OSError) as error:
+            raise ValueError(f"Could not verify train-paged files in {namespace}/{pod}") from error
+        print(f"Verified private train-paged files in {namespace}/{pod}", flush=True)
+
+
 def main():
     """Only run and train create an AscendJob. Training requires explicit model, data and metadata."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -306,10 +333,10 @@ def main():
     if args.paged_opp and not args.native:
         parser.error("--paged-opp requires --native")
     if args.paged_opp:
-        package = ROOT / ".validation/train_smla_paged/opp/vendors/custom_transformer"
-        for component in ("bin/set_env.bash", "op_impl/cpu/aicpu_kernel/impl/libtransformer_aicpu_kernels.so"):
-            if not (package / component).is_file() or not (package / component).stat().st_size:
-                parser.error(f"Missing private train-paged component: {package / component}")
+        try:
+            check_paged_package(args.template)
+        except ValueError as error:
+            parser.error(str(error))
     if args.vllm and not training:
         parser.error("--vllm requires train or train-check")
     if training and (not args.model or not args.meta or not 5 <= args.minutes <= 110):

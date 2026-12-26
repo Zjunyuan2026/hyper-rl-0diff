@@ -15,6 +15,7 @@
 """Offline coverage for DS4.1 cluster input preparation."""
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -37,6 +38,23 @@ def _template(root: Path) -> dict:
 
 class TestInputs(unittest.TestCase):
     """No Kubernetes credentials or accelerator dependencies are used."""
+
+    def test_private_paged_package_checks_both_files_in_audit_pod(self):
+        with tempfile.TemporaryDirectory() as folder:
+            template = Path(folder) / "config.json"
+            template.write_text(json.dumps(_template(Path(folder))), encoding="utf-8")
+            with patch.dict(os.environ, AUDIT_POD="dev"), patch.object(Path, "stat", side_effect=PermissionError), \
+                    patch.object(launcher, "kube") as kube:
+                launcher.check_paged_package(template)
+                args = kube.call_args.args
+                self.assertEqual(args[:6], ("test", "exec", "dev", "--", "bash", "-c"))
+                base = "/repo/.validation/train_smla_paged/opp/vendors/custom_transformer/"
+                self.assertEqual(Path(args[-2]).as_posix(), base + "bin/set_env.bash")
+                self.assertEqual(Path(args[-1]).as_posix(),
+                                 base + "op_impl/cpu/aicpu_kernel/impl/libtransformer_aicpu_kernels.so")
+                kube.side_effect = OSError("unavailable")
+                with self.assertRaisesRegex(ValueError, "Could not verify"):
+                    launcher.check_paged_package(template)
 
     def test_missing_paged_package_prevents_submission(self):
         args = ["launcher", "train", "--template", "template.json", "--native", "--paged-opp"]
