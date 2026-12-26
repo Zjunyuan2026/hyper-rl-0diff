@@ -16,15 +16,16 @@
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import torch
 
 from ds41_native import LayerTrace, LocalExperts, Rows, _causal_indices, _read_pages, _separate_pages
-from ds41_native import _device_rows, _single_query, native_config, preserve_cache_pages
+from ds41_native import _device_rows, _single_query, check_attention_branches, native_config, preserve_cache_pages
 from ds41_native import release_weights, transfer
 from ds41_vrun import configure_native_opp
 
@@ -77,6 +78,23 @@ class TestNative(unittest.TestCase):
         self.assertTrue(torch.equal(output, expected.to(q.dtype)))
         with self.assertRaises(ValueError):
             _single_query(q.expand(2, -1, -1), raw, cmp, torch.zeros(2), 1.)
+
+    def test_attention_preflight(self):
+        check = Mock()
+        module = "hyper_rl.unified_execution.ops.attention.paged_sparse_mla"
+        device = torch.device("cpu")
+        replacement = SimpleNamespace(PagedSparseMLA=check)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, {module: replacement}):
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(dict(num_attention_heads=64, compress_ratios=[0, 2, 1, 2])))
+            with patch("builtins.print") as emit:
+                check_attention_branches(path.parent, device, 1)
+                self.assertEqual(emit.call_count, 2)
+                self.assertEqual(check.call_args_list, [call(device, 64, (1,)), call(device, 64, (2,))])
+                check.side_effect = RuntimeError("invisible branch")
+                with self.assertRaisesRegex(RuntimeError, "invisible branch"):
+                    check_attention_branches(path.parent, device, 1)
+                self.assertEqual(emit.call_count, 2)
 
     def test_cache_probe_preserves_or_removes_stride(self):
         class Plane(torch.nn.Module):

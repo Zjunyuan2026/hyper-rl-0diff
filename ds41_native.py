@@ -569,11 +569,28 @@ def _compare_attention(engine: NativeEngine, rank: int, compare_opp: bool) -> No
             _compare_positions(engine, "explicit-decode")
 
 
-def probe(meta: Path, pages=False, attention=False, compare_opp=False) -> None:
+def check_attention_branches(meta: Path, device: torch.device, rank: int) -> None:
+    """Check visibility of the two independent KV banks before using a full checkpoint."""
+    from hyper_rl.unified_execution.ops.attention.paged_sparse_mla import PagedSparseMLA
+
+    config = json.loads((meta / "config.json").read_bytes())
+    heads = config["num_attention_heads"]
+    ratios = sorted(set(config["compress_ratios"][:40]) - {0})
+    if ratios != [1, 2]:
+        raise ValueError(f"Unexpected Miles compression ratios {ratios}")
+    for ratio in ratios:
+        PagedSparseMLA(device, heads, (ratio,))
+        print(f"PASS native KV visibility rank={rank} heads={heads} ratio={ratio}", flush=True)
+
+
+def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=False) -> None:
     """Exercise native layout on a single Die. Synthetic values never enter the real job."""
     from ds41_vrun import initialize
     import os
     rank, device, *_ = initialize(inference_probe=compare_opp and os.environ["LOCAL_RANK"] == "1")
+    if branches:
+        check_attention_branches(meta, device, rank)
+        return
     from ds41_model import skeleton
     from ds41_experts import shard_experts
 
@@ -630,4 +647,5 @@ def probe(meta: Path, pages=False, attention=False, compare_opp=False) -> None:
 
 if __name__ == "__main__":
     probe(Path(sys.argv[1]), pages="--compare-pages" in sys.argv[2:],
-          attention="--compare-attention" in sys.argv[2:], compare_opp=compare_opp)
+          attention="--compare-attention" in sys.argv[2:], compare_opp=compare_opp,
+          branches="--check-branches" in sys.argv[2:])

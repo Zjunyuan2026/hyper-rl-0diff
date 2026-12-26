@@ -17,8 +17,8 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 case "${1:-train}" in
-    train|train-check) action=${1:-train} ;;
-    *) echo 'Usage: bash scripts/ds41_rollout.sh [train|train-check]' >&2; exit 2 ;;
+    train|train-check|check-attention) action=${1:-train} ;;
+    *) echo 'Usage: bash scripts/ds41_rollout.sh [train|train-check|check-attention]' >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then echo 'Unexpected extra arguments' >&2; exit 2; fi
 template=${TEMPLATE:-configs/hyper_rl_0diff.json}
@@ -32,6 +32,20 @@ mkdir -p logs
 log=$(mktemp "logs/ds41-rollout-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 echo "Live log: $PWD/$log"
 sudo -v
+if [[ "$action" == check-attention ]]; then
+    relative=$(python -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve().relative_to(pathlib.Path.cwd()))' "$meta")
+    pod=${AUDIT_POD:-zhangjunyuan-hyper-rl-0diff-master-0}
+    sudo kubectl exec -n "$namespace" "$pod" -- bash -c \
+        'cd /repo && source scripts/ds41_hp_env.sh && exec timeout -k 8s 110s torchrun --standalone --nproc-per-node=2 ds41_native.py "$1" --check-branches' \
+        check "/repo/$relative" 2>&1 | tee -a "$log"
+    for rank in 0 1; do
+        for ratio in 1 2; do
+            grep -qE "^PASS native KV visibility rank=$rank heads=[0-9]+ ratio=$ratio$" "$log" || exit 1
+        done
+    done
+    echo 'PASS native attention visibility on both development ranks' | tee -a "$log"
+    exit 0
+fi
 if [[ "$action" == train ]]; then
     active=$(sudo -n kubectl get ascendjob,pod -n "$namespace" -l ds41-probe -o name)
     if [[ -n "$active" ]]; then
