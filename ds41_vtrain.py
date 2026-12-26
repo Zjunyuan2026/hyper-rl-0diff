@@ -22,7 +22,7 @@ import torch
 import torch.distributed as dist
 
 from ds41_storage import load
-from ds41_train import offload
+from ds41_train import LIMIT as LONG_LIMIT, WIDTH as LONG_WIDTH, dataset, offload
 from ds41_update import ShardedAdam
 from ds41_vengine import Engine
 from hyper_rl.algorithm.reward import extract_answer
@@ -51,13 +51,22 @@ def short_data(meta):
     raise ValueError("Not enough GSM8K questions")
 
 
+def generate_actions(engine, prompt, limit, seed):
+    """Every EP peer runs the same number of calls. Only count actions through the first EOS."""
+    ids, saved = engine.generate(prompt, limit, seed)
+    n = ids.index(1) + 1 if 1 in ids else len(ids)
+    if len(ids) != limit or len(saved) != limit:
+        raise RuntimeError("Incomplete EP generation")
+    return ids[:n], saved[:n].clone()
+
+
 def run(path, rank, device, expected, world, ep, pair):
     from pathlib import Path
     from hyper_rl.unified_execution.batch_invariant import verify_batch_invariant
 
     def status(event, **values):
         if not rank:
-            print("FLASH", event, json.dumps(values, allow_nan=False), flush=True)
+            print("FLASH", event, json.dumps(values, allow_nan=False, ensure_ascii=False), flush=True)
 
     def reduce(values):
         stats = torch.tensor(values, dtype=torch.int32, device=device)
@@ -66,6 +75,10 @@ def run(path, rank, device, expected, world, ep, pair):
 
     spec = json.loads(path.read_bytes())
     native = spec.get("native", False)
+    full = spec.get("full_rollout", False)
+    if full and not native:
+        raise ValueError("Full rollout requires native vLLM")
+    width, limit = (LONG_WIDTH, LONG_LIMIT) if full else (WIDTH, LIMIT)
     backend = "native" if native else "vllm"
     if not spec.get("vllm") or world.size() != 256 or ep.size() != 128 or pair.size() != 2:
         raise RuntimeError("Require 256 ranks and independent vLLM")
@@ -75,13 +88,13 @@ def run(path, rank, device, expected, world, ep, pair):
     status("loading", world=256, ep=128, engine=backend)
     actor = load(*model_args)
     opt = ShardedAdam(actor, pair, world_group=world)
-    tok, entries = short_data(meta)
+    tok, entries = dataset(meta) if full else short_data(meta)
     dist.barrier(group=world)
     actor_bytes = torch.npu.memory_allocated()
     status("starting_vllm", allocated_gib=actor_bytes / 2**30)
     if native:
         from ds41_native import NativeEngine
-        engine = NativeEngine(meta, Path(spec["stage"]), ep, actor, rank)
+        engine = NativeEngine(meta, Path(spec["stage"]), ep, actor, rank, capacity=max(256, width))
         status("native_decoder", implementation=engine.implementation, layers=40, experts=384)
     else:
         engine = Engine(json.loads((meta / "config.json").read_bytes()), WIDTH,
@@ -89,6 +102,24 @@ def run(path, rank, device, expected, world, ep, pair):
     reports = []
     dist.barrier(group=world)
     status("published", version=0, tensors=len(actor.state_dict()), ranks=256)
+
+    def sample(prompt, row, seed, count, phase):
+        ids, lp = generate_actions(engine, prompt, count, seed)
+        if full:
+            lengths = torch.tensor([len(ids), int(ids[-1] == 1), int(len(ids) > 1),
+                                    int(not torch.isfinite(lp).all())], device=device, dtype=torch.int32)
+            dist.all_reduce(lengths, group=world)
+            total, eos, multi, bad = lengths.tolist()
+            if not multi or bad:
+                raise RuntimeError(f"Unusable {phase} rollout: multi={multi} nonfinite={bad}")
+            status("generation", phase=phase, version=engine.version, tokens=total, eos=eos,
+                   at_limit=256-eos, mean_tokens=round(total / 256, 2))
+            if not rank:
+                status("sample", phase=phase, version=engine.version, row=row, tokens=len(ids),
+                       question=tok.decode(prompt, skip_special_tokens=True),
+                       response=tok.decode(ids, skip_special_tokens=True))
+        return ids, lp
+
     for trial in range(4):
         version = opt.version
         if version == 2:
@@ -97,13 +128,11 @@ def run(path, rank, device, expected, world, ep, pair):
             raise RuntimeError("Stale vLLM version")
         verify_batch_invariant({})
         row, prompt, target = entries[trial * 32 + rank // 8]
-        status("vllm_rollout", version=version, trial=trial, actions=LIMIT)
+        status("vllm_rollout", version=version, trial=trial, actions=limit)
         started = time.monotonic()
         seed = 82000 + trial * 256 + rank
-        ids, saved = engine.generate(prompt, LIMIT, seed)
-        # All EP peers execute exactly LIMIT calls. The first EOS ends the scored trajectory.
-        n = ids.index(1) + 1 if 1 in ids else LIMIT
-        ids, saved = ids[:n], saved[:n]
+        ids, saved = sample(prompt, row, seed, limit, "train")
+        n = len(ids)
         reward = int(extract_answer(tok.decode(ids, skip_special_tokens=True)) == target)
         local = torch.tensor([row, reward], dtype=torch.int32, device=device)
         all_rows = local.new_empty(512)
@@ -117,6 +146,7 @@ def run(path, rank, device, expected, world, ep, pair):
         status("rewards", mixed=mixed, correct=correct)
         generated = time.monotonic()
         if not mixed:
+            status("retry", trial=trial, reason="no within-group reward variation")
             continue
         advantage = ((rewards - mean) / (std + 1e-6)).flatten()[rank].item()
         engine.release()
@@ -127,7 +157,7 @@ def run(path, rank, device, expected, world, ep, pair):
         status("vllm_released", allocated_gib=allocated / 2**30, max_extra_gib=retained.item() / 2**30)
         if retained.item() > 6 * 2**30:
             raise RuntimeError("vLLM still holds too much memory for HP backward")
-        tokens = torch.full((1, WIDTH), 2, dtype=torch.long)
+        tokens = torch.full((1, width), 2, dtype=torch.long)
         tokens[0, :len(prompt)+n] = torch.tensor(prompt + ids)
         actor.train()
         with offload(actor, device):
@@ -152,6 +182,8 @@ def run(path, rank, device, expected, world, ep, pair):
         record = dict(row=row, tokens=prompt + ids, prompt_length=len(prompt), version=version,
                       sampled=saved.tolist(), rescored=scores.detach().tolist(), reward=reward,
                       advantage=advantage, engine=backend, seed=seed)
+        if full:
+            record.update(full_rollout=True, response=tok.decode(ids, skip_special_tokens=True))
         (output / f"step-{version + 1}-rank-{rank}.json").write_text(json.dumps(record))
         del loss, logits, ratio, scores
         gc.collect()
@@ -166,8 +198,14 @@ def run(path, rank, device, expected, world, ep, pair):
         count = engine.publish(actor, opt.version)
         dist.barrier(group=world)
         status("published", version=opt.version, tensors=count, ranks=256)
-        # Score the identical sampled action under the new policy on both engines.
-        new_ids, new_lp = engine.generate(prompt, 1, seed)
+        # The old action and the new action share the prompt, so compare their first position.
+        if full:
+            status("post_rollout", version=opt.version, actions=limit)
+        new_ids, new_lp = sample(prompt, row, seed, limit if full else 1, "post_publish")
+        if full:
+            post = dict(version=opt.version, row=row, seed=seed, tokens=new_ids, sampled=new_lp.tolist(),
+                        response=tok.decode(new_ids, skip_special_tokens=True))
+            (output / f"post-{opt.version}-rank-{rank}.json").write_text(json.dumps(post))
         with torch.no_grad():
             actor.eval()
             new_logits = actor(input_ids=tokens.to(device), use_cache=False,

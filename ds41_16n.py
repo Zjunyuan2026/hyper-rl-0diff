@@ -198,6 +198,10 @@ def _read_node_logs(directory: Path, offsets: dict) -> None:
                     break
                 offsets[log] = stream.tell()
                 line = raw.decode("utf-8", errors="replace")
+                if "FLASH sample " in line:
+                    if log.name == "node0.log":
+                        print(line.rstrip(), flush=True)
+                    continue
                 if log.name == "node0.log" and ("FLASH " in line or "Error:" in line):
                     print(line.rstrip()[:600], flush=True)
                 if ("torch.distributed.elastic.multiprocessing.errors.ChildFailedError:" in line or
@@ -210,6 +214,8 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
     end = time.monotonic() + seconds
     offsets = {}
     while time.monotonic() < end:
+        if training:
+            _read_node_logs(directory, offsets)
         if (directory / "pass").exists():
             if training:
                 reports = json.loads((directory / "steps.json").read_bytes())
@@ -223,8 +229,6 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
                 print("PASS HP two-step GRPO", reports, flush=True)
             print("PASS 16 nodes / 256 ranks", flush=True)
             return
-        if training:
-            _read_node_logs(directory, offsets)
         if any(directory.glob("failed-*")):
             sys.exit(f"Pod failure. See {directory}")
         pods = json.loads(kube(namespace, "get", "pods", "-l", "ds41-probe=" + name, "-o", "json"))["items"]
@@ -284,6 +288,8 @@ def main():
     parser.add_argument("--meta", type=Path)
     parser.add_argument("--vllm", action="store_true", help="Independent vLLM, rank-local publication, short responses")
     parser.add_argument("--native", action="store_true", help="Native Ascend V4.1 forward, measure logprob drift")
+    parser.add_argument("--full-rollout", action="store_true",
+                        help="Use step-by-step GSM8K prompts and up to 256 new tokens before and after each update")
     parser.add_argument("--minutes", type=int, default=70)
     parser.add_argument("--zone")
     parser.add_argument("--extra-path", default="")
@@ -294,6 +300,8 @@ def main():
     training = args.action in ("train", "train-check")
     if args.native and (not training or args.vllm):
         parser.error("--native requires train or train-check and excludes --vllm")
+    if args.full_rollout and not args.native:
+        parser.error("--full-rollout requires --native")
     if args.vllm and not training:
         parser.error("--vllm requires train or train-check")
     if training and (not args.model or not args.meta or not 5 <= args.minutes <= 110):
@@ -319,7 +327,10 @@ def main():
         print("Independent vLLM TP1, EP128, two short-answer updates", flush=True)
     if args.native:
         config.update(native=True, vllm=True)
-        print("Native Ascend V4.1 TP1 with EP128 adapter, two short-answer updates", flush=True)
+        if args.full_rollout:
+            config.update(full_rollout=True)
+        mode = "256-token rollouts" if args.full_rollout else "short-answer rollouts"
+        print(f"Native Ascend V4.1 TP1 with EP128 adapter, two updates, {mode}", flush=True)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     if training:
         (directory / "ds41_entry.py").write_bytes((ROOT / "ds41_entry.py").read_bytes())

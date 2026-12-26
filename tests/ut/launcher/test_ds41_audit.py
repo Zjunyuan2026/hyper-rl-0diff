@@ -23,6 +23,34 @@ from scripts.ds41_audit import audit_publications, audit_step, verify_response
 
 
 class TestAudit(unittest.TestCase):
+    def test_full_rollout(self):
+        def encode(text, **kwargs):
+            self.assertIn("Solve step by step", text)
+            return SimpleNamespace(ids=[8, 10])
+
+        tokenizer = SimpleNamespace(encode=encode, decode=lambda ids, **kw: f"#### {ids[0]}")
+        inputs = (dict(question=["Find the sum"], answer=["#### 31"]), tokenizer)
+        report = dict(engine="native", version=2, norm=1, changed_dense=1, changed_expert=1,
+                      changed_first_action=2, tokens=512, correct=1, mixed_groups=1, bitdiff=0, clip=1,
+                      post_publish_bitdiff=1, tensors_per_rank=964)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for rank in (0, 1):
+                ids = [30 + rank] * 256
+                data = dict(version=1, engine="native", row=0, seed=rank, tokens=[0, 8, 10] + ids,
+                            prompt_length=3, full_rollout=True, sampled=[-1] * 256, rescored=[-1] * 256,
+                            response=tokenizer.decode(ids), reward=rank, advantage=(rank-0.5) / (0.5**0.5 + 1e-6))
+                (folder / f"step-2-rank-{rank}.json").write_text(json.dumps(data), encoding="utf-8")
+                post = dict(version=2, row=0, seed=rank, tokens=[32, 1], sampled=[-1, -2], response="#### 32")
+                path = folder / f"post-2-rank-{rank}.json"
+                path.write_text(json.dumps(post), encoding="utf-8")
+            self.assertEqual(audit_step(folder, report, 2, 2, 2, inputs, full=True), {0})
+            for change in (dict(version=1), dict(tokens=[1, 32]), dict(tokens=[32, 33]), dict(tokens=[-1, 1]),
+                           dict(response="#### 31"), dict(sampled=[-1]), dict(seed=0)):
+                path.write_text(json.dumps({**post, **change}), encoding="utf-8")
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    audit_step(folder, report, 2, 2, 2, inputs, full=True)
+
     def test_native_requires_provenance(self):
         reports = [dict(engine="native", version=i, tokens=800+i, tensors_per_rank=964, bitdiff=i,
                         post_publish_bitdiff=42) for i in (1, 2)]

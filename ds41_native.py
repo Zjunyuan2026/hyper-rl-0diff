@@ -186,7 +186,7 @@ def release_weights(model: nn.Module) -> int:
     return model._flash_version
 
 
-def install(meta, stage, group, actor):
+def install(meta, stage, group, actor, *, progress=False):
     """Use the vendor decoder and attention unchanged, with shard-aware loading and lookup."""
     from vllm import ModelRegistry
     from vllm.plugins import load_general_plugins
@@ -199,9 +199,17 @@ def install(meta, stage, group, actor):
     native._engram_enabled_for_runtime = lambda *args: False
     cls = native.AscendDeepseekV41LLMForCausalLM
 
+    prefill = 0
+
     def with_rows(module, args, kwargs):
+        nonlocal prefill
         ids, positions = args[:2]
         lookup, mask = rows.prepare(ids, positions)
+        if progress:
+            if ids.numel() > 1:
+                prefill = len(rows.ids)
+            elif prefill and (len(rows.ids) - prefill) % 32 == 0:
+                print("FLASH decode", json.dumps(dict(rank=0, generated=len(rows.ids) - prefill)), flush=True)
         kwargs.update(engram_lookups=lookup, engram_mask=mask, engram_pending=None)
         return args, kwargs
 
@@ -234,7 +242,7 @@ def native_config(flat: dict) -> dict:
 
 
 class NativeEngine(Engine):
-    def __init__(self, meta, stage, group, actor, rank):
+    def __init__(self, meta, stage, group, actor, rank, *, capacity=256):
         from safetensors.torch import save_file
         from vllm import LLM
         from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
@@ -248,11 +256,11 @@ class NativeEngine(Engine):
         for name in ("tokenizer.json", "tokenizer_config.json"):
             (folder / name).symlink_to((meta / name).resolve())
         save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
-        cls = install(meta, stage, group, actor)
+        cls = install(meta, stage, group, actor, progress=capacity > 256 and rank == 0)
         self.llm = LLM(model=str(folder), tokenizer=str(folder), skip_tokenizer_init=False,
                        dtype="bfloat16", enforce_eager=True, language_model_only=True,
-                       max_model_len=256, tensor_parallel_size=1, max_num_seqs=1, block_size=128,
-                       max_num_batched_tokens=256, enable_prefix_caching=False, enable_chunked_prefill=False,
+                       max_model_len=capacity, tensor_parallel_size=1, max_num_seqs=1, block_size=128,
+                       max_num_batched_tokens=capacity, enable_prefix_caching=False, enable_chunked_prefill=False,
                        additional_config={"weight_nz_mode": 0},
                        gpu_memory_utilization=0.48, kv_cache_memory_bytes=512 * 1024**2,
                        async_scheduling=False, seed=4800 + rank, logprobs_mode="raw_logprobs")

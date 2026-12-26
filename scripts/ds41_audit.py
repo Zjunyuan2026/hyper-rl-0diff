@@ -33,12 +33,14 @@ def verify_response(record, table, tokenizer):
     check(0 <= row < len(table["question"]), "Invalid GSM8K row")
     question = table["question"][row].strip()
     prompt = question + '\nSolve step by step. End with "#### NUMBER" on its own line.'
-    if record.get("engine") in ("vllm", "native"):
+    if record.get("engine") in ("vllm", "native") and not record.get("full_rollout"):
         prompt = question + '\nReturn only the final numeric answer formatted as "#### NUMBER".'
     expected = [0] + tokenizer.encode("<｜User｜>" + prompt + "<｜Assistant｜>", add_special_tokens=False).ids
     prefix = record["prompt_length"]
     check(record["tokens"][:prefix] == expected, f"GSM8K prompt mismatch at row {row}")
     answer = tokenizer.decode(record["tokens"][prefix:], skip_special_tokens=True)
+    if record.get("full_rollout"):
+        check(record["response"] == answer, "Saved response disagrees with action ids")
 
     def final(text):
         numbers = re.findall(r"#### (-?[0-9.,]+)", text[-300:])
@@ -48,7 +50,21 @@ def verify_response(record, table, tokenizer):
     check(truth is not None and int(truth == final(answer)) == record["reward"], f"GSM8K reward mismatch at row {row}")
 
 
-def audit_step(folder, report, step, world=256, group=8, inputs=None):
+def verify_post(record, post, step, limit, tokenizer=None):
+    """Check the new policy generated a separate rollout for the same prompt."""
+    check(post["version"] == step and post["row"] == record["row"] and post["seed"] == record["seed"],
+          "Wrong post-publication version, question or seed")
+    ids = post["tokens"]
+    check(0 < len(ids) == len(post["sampled"]) <= limit and
+          all(type(x) is int and 0 <= x < 129280 for x in ids), "Post-publication actions")
+    check(1 not in ids[:-1] and (len(ids) == limit or ids[-1] == 1), "Post-publication EOS")
+    check(all(math.isfinite(x) and x <= 0 for x in post["sampled"]), "Post-publication log probabilities")
+    if tokenizer is not None:
+        check(tokenizer.decode(ids, skip_special_tokens=True) == post["response"], "Post-publication text")
+    return len(ids)
+
+
+def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False):
     """Recompute exact FP32 equality from the two independent serialized log probabilities."""
     check(report["version"] == step, "Version order")
     native = report.get("engine") == "native"
@@ -56,7 +72,9 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None):
     if independent:
         check(0 <= report["post_publish_bitdiff"] <= (world if native else 0) and report["tensors_per_rank"] > 0,
               "vLLM publication")
-    limit = 12 if independent else 256
+    check(not full or native, "Unexpected full rollout engine")
+    limit = 12 if independent and not full else 256
+    post_tokens = 0
     for field in ("norm", "changed_dense", "changed_expert", "changed_first_action"):
         check(math.isfinite(report[field]) and report[field] > 0, f"Invalid {field}")
     check(0 < report["clip"] <= 1, "Bad gradient clipping")
@@ -70,6 +88,10 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None):
             record = json.loads((folder / (label + ".json")).read_bytes())
             check(record["version"] == step - 1, label + " stale version")
             check(record.get("engine") == report.get("engine"), label + " wrong engine")
+            check(record.get("full_rollout", False) == full, label + " wrong rollout mode")
+            if full:
+                post = json.loads((folder / f"post-{step}-rank-{rank}.json").read_bytes())
+                post_tokens += verify_post(record, post, step, limit, inputs[1] if inputs else None)
             prefix = record["prompt_length"]
             ids = record["tokens"]
             a, b = record["sampled"], record["rescored"]
@@ -100,6 +122,9 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None):
             check(math.isclose(expected, item["advantage"], abs_tol=1e-6), f"Bad advantage {start}")
     check(report["tokens"] == total and report["bitdiff"] == drift, "Action totals")
     check(report["mixed_groups"] == mixed > 0 and report["correct"] == correct, "Reward totals")
+    if full:
+        check(post_tokens > world and total > world, "Single-token-only batch")
+        print(f"PASS version {step} post-publication rollout ranks={world} tokens={post_tokens}")
     print(f"Step {step} ranks={world} tokens={total} BitDiff={drift} mixed={mixed} correct={int(correct)}")
     if native:
         print(f"Native mean absolute LogP difference={abs_error/total:.7g}")
@@ -154,7 +179,8 @@ def audit(folder, meta=None):
                            native=spec.get("native", False))
     else:
         check(all(r.get("engine") is None for r in reports), "Unexpected engine in shared HP run")
-    first, second = [audit_step(folder, report, step, inputs=inputs) for step, report in enumerate(reports, 1)]
+    first, second = [audit_step(folder, report, step, inputs=inputs, full=spec.get("full_rollout", False))
+                     for step, report in enumerate(reports, 1)]
     check(first.isdisjoint(second), "Prompts repeated across updates")
     if inputs is not None:
         print("PASS 64 GSM8K prompts and 512 recomputed rewards")
