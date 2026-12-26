@@ -27,6 +27,11 @@ def check(condition, message):
         raise ValueError(message)
 
 
+def _answer(text: str):
+    numbers = re.findall(r"#### (-?[0-9.,]+)", text[-300:])
+    return numbers[-1].replace(",", "") if numbers else None
+
+
 def verify_response(record, table, tokenizer):
     """Recover the exact question and score the response again without reading a saved answer string."""
     row = record["row"]
@@ -44,12 +49,9 @@ def verify_response(record, table, tokenizer):
     if record.get("full_rollout"):
         check(record["response"] == answer, "Saved response disagrees with action ids")
 
-    def final(text):
-        numbers = re.findall(r"#### (-?[0-9.,]+)", text[-300:])
-        return numbers[-1].replace(",", "") if numbers else None
-
-    truth = final(table["answer"][row])
-    check(truth is not None and int(truth == final(answer)) == record["reward"], f"GSM8K reward mismatch at row {row}")
+    truth = _answer(table["answer"][row])
+    check(truth is not None and int(truth == _answer(answer)) == record["reward"], f"GSM8K reward mismatch at row {row}")
+    return truth
 
 
 def verify_post(record, post, step, limit, tokenizer=None):
@@ -77,6 +79,7 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
     check(not full or native, "Unexpected full rollout engine")
     limit = 12 if independent and not full else 256
     post_tokens = 0
+    formatted = post_formatted = post_correct = 0
     for field in ("norm", "changed_dense", "changed_expert", "changed_first_action"):
         check(math.isfinite(report[field]) and report[field] > 0, f"Invalid {field}")
     check(0 < report["clip"] <= 1, "Bad gradient clipping")
@@ -114,7 +117,12 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
                 abs_error += abs(x - y)
             check(record["reward"] in (0, 1), label + " invalid reward")
             if inputs is not None:
-                verify_response(record, *inputs)
+                truth = verify_response(record, *inputs)
+                if full:
+                    formatted += int(_answer(record["response"]) is not None)
+                    prediction = _answer(post["response"])
+                    post_formatted += int(prediction is not None)
+                    post_correct += int(prediction == truth)
             total += len(a)
             correct += record["reward"]
             batch.append(record)
@@ -132,6 +140,9 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
     if full:
         check(post_tokens > world and total > world, "Single-token-only batch")
         print(f"PASS version {step} post-publication rollout ranks={world} tokens={post_tokens}")
+        if inputs is not None:
+            print(f"Step {step} paired responses n={world} train_formatted={formatted} train_correct={correct} "
+                  f"post_formatted={post_formatted} post_correct={post_correct}")
     print(f"Step {step} ranks={world} tokens={total} BitDiff={drift} mixed={mixed} correct={int(correct)}")
     if native:
         print(f"Native mean absolute LogP difference={abs_error/total:.7g}")

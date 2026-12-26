@@ -18,6 +18,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from scripts.ds41_audit import audit_publications, audit_step, verify_response
 
@@ -44,7 +45,10 @@ class TestAudit(unittest.TestCase):
                 post = dict(version=2, row=0, seed=rank, tokens=[32, 1], sampled=[-1, -2], response="#### 32")
                 path = folder / f"post-2-rank-{rank}.json"
                 path.write_text(json.dumps(post), encoding="utf-8")
-            self.assertEqual(audit_step(folder, report, 2, 2, 2, inputs, full=True), {0})
+            with patch("builtins.print") as emit:
+                self.assertEqual(audit_step(folder, report, 2, 2, 2, inputs, full=True), {0})
+                emit.assert_any_call("Step 2 paired responses n=2 train_formatted=2 train_correct=1 "
+                                     "post_formatted=2 post_correct=0")
             for change in (dict(version=1), dict(tokens=[1, 32]), dict(tokens=[32, 33]), dict(tokens=[-1, 1]),
                            dict(response="#### 31"), dict(sampled=[-1]), dict(seed=0)):
                 path.write_text(json.dumps({**post, **change}), encoding="utf-8")
