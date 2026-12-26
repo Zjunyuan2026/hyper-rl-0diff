@@ -13,13 +13,29 @@
 # limitations under the License.
 # ============================================================================
 """Publication lifecycle checks with a small in-process inference replica."""
+import os
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
 import ds41_vengine as engine
+from ds41_vrun import _init_local_group
+
+
+class TestLocalGroup(unittest.TestCase):
+    """Exercise per-Die rendezvous without binding a fixed local port."""
+
+    def test_store_owns_listener(self) -> None:
+        dist = Mock()
+        store = dist.TCPStore.return_value
+        store.port = 42345
+        with patch.dict(os.environ, MASTER_PORT="33013"):
+            _init_local_group(dist)
+            dist.TCPStore.assert_called_once_with("127.0.0.1", 0, 1, True)
+            dist.init_process_group.assert_called_once_with("hccl", store=store, rank=0, world_size=1)
+            self.assertEqual(os.environ["MASTER_PORT"], "42345")
 
 
 def _replica() -> torch.nn.Module:

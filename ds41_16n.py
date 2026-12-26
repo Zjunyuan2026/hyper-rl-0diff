@@ -187,10 +187,28 @@ def kube(namespace, *args, timeout=45):
     return subprocess.check_output(command, text=True, timeout=timeout).strip()
 
 
+def _read_node_logs(directory: Path, offsets: dict) -> None:
+    """Catch failed torchrun workers before the other nodes time out in HCCL."""
+    for log in sorted((directory / "runs/probe").glob("node*.log")):
+        with log.open("rb") as stream:
+            stream.seek(offsets.get(log, 0))
+            while True:
+                raw = stream.readline()
+                if not raw.endswith(b"\n"):
+                    break
+                offsets[log] = stream.tell()
+                line = raw.decode("utf-8", errors="replace")
+                if log.name == "node0.log" and ("FLASH " in line or "Error:" in line):
+                    print(line.rstrip()[:600], flush=True)
+                if ("torch.distributed.elastic.multiprocessing.errors.ChildFailedError:" in line or
+                        ("torch.distributed.DistNetworkError:" in line and "EADDRINUSE" in line)):
+                    sys.exit(f"Distributed worker failed in {log}: {line.strip()[:600]}")
+
+
 def monitor(namespace, name, directory, seconds=1500, training=False):
     """Wait for all rank markers or a bounded failure."""
     end = time.monotonic() + seconds
-    offset = 0
+    offsets = {}
     while time.monotonic() < end:
         if (directory / "pass").exists():
             if training:
@@ -205,14 +223,8 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
                 print("PASS HP two-step GRPO", reports, flush=True)
             print("PASS 16 nodes / 256 ranks", flush=True)
             return
-        log = directory / "runs/probe/node0.log"
-        if training and log.is_file():
-            with log.open(encoding="utf-8", errors="replace") as stream:
-                stream.seek(offset)
-                for line in stream:
-                    if "FLASH " in line or "Error:" in line:
-                        print(line.rstrip()[:600], flush=True)
-                offset = stream.tell()
+        if training:
+            _read_node_logs(directory, offsets)
         if any(directory.glob("failed-*")):
             sys.exit(f"Pod failure. See {directory}")
         pods = json.loads(kube(namespace, "get", "pods", "-l", "ds41-probe=" + name, "-o", "json"))["items"]

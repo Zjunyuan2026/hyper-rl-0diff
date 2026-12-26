@@ -38,6 +38,24 @@ def _template(root: Path) -> dict:
 class TestInputs(unittest.TestCase):
     """No Kubernetes credentials or accelerator dependencies are used."""
 
+    def test_worker_failure_while_other_nodes_are_running(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            logs = root / "runs/probe"
+            logs.mkdir(parents=True)
+            (logs / "node0.log").write_bytes(b"initializing HCCL\n")
+            worker = logs / "node11.log"
+            worker.write_bytes(b"WARNING: experimental backend\ntorch.distributed.DistNetworkError: port: 33013")
+            offsets = {}
+            launcher._read_node_logs(root, offsets)
+            with worker.open("ab") as stream:
+                stream.write(b", name: EADDRINUSE\n")
+            with self.assertRaisesRegex(SystemExit, "node11.log.*EADDRINUSE"):
+                launcher._read_node_logs(root, offsets)
+            worker.write_bytes(b"torch.distributed.elastic.multiprocessing.errors.ChildFailedError: \n")
+            with self.assertRaisesRegex(SystemExit, "node11.log.*ChildFailedError"):
+                launcher.monitor("test", "example", root, training=True)
+
     def test_check_only(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder) / "repo"

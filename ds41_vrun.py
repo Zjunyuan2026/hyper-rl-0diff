@@ -28,12 +28,19 @@ def configure_native_opp():
         os.environ["ASCEND_CUSTOM_OPP_PATH"] = ":".join(filter(None, [*paths, vendor]))
 
 
+def _init_local_group(dist) -> None:
+    """Let the OS bind a free port and keep the same listener through HCCL init."""
+    store = dist.TCPStore("127.0.0.1", 0, 1, True)
+    os.environ["MASTER_PORT"] = str(store.port)
+    dist.init_process_group("hccl", store=store, rank=0, world_size=1)
+
+
 def initialize():
     rank, local, size = (int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
     host, port = os.environ["MASTER_ADDR"], int(os.environ["MASTER_PORT"]) + 7
     os.environ.update(ASCEND_RT_VISIBLE_DEVICES=str(local), VLLM_ENABLE_V1_MULTIPROCESSING="0",
                       RANK="0", LOCAL_RANK="0", WORLD_SIZE="1", LOCAL_WORLD_SIZE="1",
-                      MASTER_ADDR="127.0.0.1", MASTER_PORT=str(33000 + local))
+                      MASTER_ADDR="127.0.0.1", MASTER_PORT="0")
     for key in ("TORCHELASTIC_USE_AGENT_STORE", "VLLM_BATCH_INVARIANT", "RAY_ADDRESS"):
         os.environ.pop(key, None)
     import torch
@@ -46,7 +53,7 @@ def initialize():
 
     device = torch.device("npu", 0)
     torch.npu.set_device(device)
-    dist.init_process_group("hccl", rank=0, world_size=1)
+    _init_local_group(dist)
     policy = initialize_batch_invariant({})
     expected = select_backends(fused=True, indexer="cann", attention="cann")
     if policy["level"] != 3:
