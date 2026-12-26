@@ -62,9 +62,16 @@ cxx="$cann/toolkit/toolchain/hcc/bin/aarch64-target-linux-gnu-g++"
 includes=()
 for dir in "$cann"/{pkg_inc,include}/aicpu_common/context{,/common,/cpu_proto,/utils} \
            "$cann"/include/{experiment,experiment/cce,experiment/msprof,experiment/datagw/aicpu/common,aicpu} \
+           "$cann"/{include/toolchain,aarch64-linux/include/toolchain,pkg_inc/base} \
            "$cann"/{pkg_inc,pkg_inc/aicpu,include,include/securec,include/experiment/runtime}; do
     if [[ -d "$dir" ]]; then includes+=("-I$dir"); fi
 done
+if ! test -f "$cann/include/toolchain/dlog_pub.h" && ! test -f "$cann/aarch64-linux/include/toolchain/dlog_pub.h" &&
+   ! test -f "$cann/pkg_inc/base/dlog_pub.h"; then
+    dlog=$(find -L "$cann/include" "$cann/pkg_inc" -name dlog_pub.h -print -quit)
+    test -n "$dlog" || { echo "Cannot locate dlog_pub.h under $cann" >&2; exit 1; }
+    includes+=("-I$(dirname "$dlog")")
+fi
 libs=()
 for name in libaicpu_context.a libbase_ascend_protobuf.a; do
     path="$cann/ops_base/lib64/$name"
