@@ -25,19 +25,27 @@ target="$private/train_smla_paged"
 lib=vendors/custom_transformer/op_impl/cpu/aicpu_kernel/impl/libtransformer_aicpu_kernels.so
 test -s "$base/$lib" || { echo "Missing training library under $base" >&2; exit 1; }
 if [[ -e "$target" || -L "$target" ]]; then echo "Will not overwrite $target" >&2; exit 1; fi
-git -C "$src" cat-file -e "$rev^{commit}"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-git -C "$src" archive "$rev" | tar -x -C "$work"
-series=$(python -B -m hyper_rl.unified_execution.patches train-paged --check "$work")
+if [[ -f "$src" && "$src" == *.git.tar.gz ]]; then
+    python -B -c 'import sys,tarfile
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    archive.extractall(sys.argv[2], filter="data")' "$src" "$work"
+    src="$work/ops-transformer-0b080751.git"
+fi
+git -C "$src" cat-file -e "$rev^{commit}"
+mkdir "$work/source"
+# Only PNG documentation figures use LFS at the pinned revision.
+GIT_LFS_SKIP_SMUDGE=1 git -C "$src" archive "$rev" | tar -x -C "$work/source"
+series=$(python -B -m hyper_rl.unified_execution.patches train-paged --check "$work/source")
 mapfile -t patches <<< "$series"
-git -C "$work" -c core.whitespace=cr-at-eol apply "${patches[@]}"
+git -C "$work/source" -c core.whitespace=cr-at-eol apply "${patches[@]}"
 (
-    cd "$work"
+    cd "$work/source"
     bash build.sh --opkernel_aicpu --soc=ascend910_93 --ops=sparse_flash_mla_metadata,sparse_flash_mla_grad_metadata -j4
     cmake --build build --target cust_aicpu_kernels --parallel 4
 )
-new="$work/build/libtransformer_aicpu_kernels.so"
+new="$work/source/build/libtransformer_aicpu_kernels.so"
 for op in SparseFlashMlaMetadata SparseFlashMlaGradMetadata; do
     grep -aFq "$op" "$new" || { echo "Missing $op in $new" >&2; exit 1; }
 done

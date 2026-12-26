@@ -135,6 +135,8 @@ source scripts/ds41_hp_env.sh && timeout -k 8s 185s torchrun --standalone --npro
 cd /repo && bash scripts/ds41_build_paged.sh "$OPS_TRANSFORMER"
 ```
 
+离线环境也可以把 `OPS_TRANSFORMER` 指向可信的 `ops-transformer-0b080751.git.tar.gz`。归档内应为同名裸仓库目录，保留该提交的 Git 对象。构建跳过仅用于文档插图的 LFS 下载。编译工具及上游依赖仍需在开发容器准备好。
+
 在管理机仓库根目录执行下行，确认两颗开发 Die 的原生两路 KV 检查与 HP 连续前向、反向检查都通过。后者对长度 384 的纯滑窗和两种压缩比例检查最后一行两个标记维度的输出，以及各输入梯度是否有限、非零。
 
 ```bash
