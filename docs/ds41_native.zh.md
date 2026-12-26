@@ -10,13 +10,15 @@
 DS41_PAGED_OPP=1 bash scripts/ds41_rollout.sh
 ```
 
-完整回答模式默认开启 HP 激活卸载。用以下命令只关闭保存激活时的 CPU 卸载，保留 CPU 分片 AdamW、原生 TP1 解码、EP128 和每题 8 条回答。每条命令各提交一个作业，已有基线时只运行对照命令。
+完整回答模式默认在整个 HP 训练前向中卸载大激活。用以下命令只卸载前 12 层，保留 CPU 分片 AdamW、原生 TP1 解码、EP128 和每题 8 条回答。每条命令各提交一个作业，已有基线时只运行对照命令。
 
 ```bash
-DS41_PAGED_OPP=1 DS41_ACTIVATION_OFFLOAD=0 bash scripts/ds41_rollout.sh
+DS41_PAGED_OPP=1 DS41_OFFLOAD_LAYERS=12 bash scripts/ds41_rollout.sh
 ```
 
-`FLASH offload` 记录实际模式。审计会核对作业配置、两步报告和各 rank 的记录。
+`DS41_OFFLOAD_LAYERS` 允许 0 到 40 的整数。1 到 39 选择从第 0 层开始的连续前缀，只转移所选层内为反向保存且至少有 65,536 个元素的非参数张量，保留原始精度。40 保留原有全程卸载行为，包含解码层外的操作。0 关闭激活卸载，在 64 GiB 单 Die 上曾因反向工作区不足而退出。旧开关 `DS41_ACTIVATION_OFFLOAD=0/1` 分别等价于 0 和 40，两个开关不能同时指定。
+
+`FLASH offload` 记录配置层数。`FLASH hp_forward` 中的 `offloaded_gib` 是 rank 0 保存到 CPU 的张量字节数之和，包含重复保存的张量，实际显存节省量需看分配和预留的显存。审计会核对作业配置、两步报告和各 rank 的层数与搬运记录。
 `FLASH timing` 分开记录释放引擎、前向与损失、反向、记录与清理、权重发布、发布后复测的耗时。
 时间取自 rank 0，包含对应阶段的通信等待。`max_peak_gib` 是截至该步反向结束时各 rank 的累计分配峰值中的最大值，包含之前的推理阶段。显存不足时作业失败并进入回收流程，不会自动改回卸载模式。
 

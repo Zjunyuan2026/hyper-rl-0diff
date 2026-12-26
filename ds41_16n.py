@@ -204,8 +204,10 @@ def _read_node_logs(directory: Path, offsets: dict) -> None:
                     if log.name == "node0.log":
                         print(line.rstrip(), flush=True)
                     continue
+                if "NPUWorkspaceAllocator tried to allocate" in line:
+                    sys.exit(f"Workspace allocation failed in {log}: {line.strip()[:900]}")
                 if log.name == "node0.log" and ("FLASH " in line or "Error:" in line):
-                    print(line.rstrip()[:600], flush=True)
+                    print(line.rstrip()[:900], flush=True)
                 if ("torch.distributed.elastic.multiprocessing.errors.ChildFailedError:" in line or
                         "OutOfMemoryError:" in line or "RuntimeError: NPU out of memory" in line or
                         ("torch.distributed.DistNetworkError:" in line and "EADDRINUSE" in line)):
@@ -317,8 +319,10 @@ def main():
     parser.add_argument("--vllm", action="store_true", help="Independent vLLM, rank-local publication, short responses")
     parser.add_argument("--native", action="store_true", help="Native Ascend V4.1 forward, measure logprob drift")
     parser.add_argument("--paged-opp", action="store_true", help="Use the private combined train-paged OPP")
-    parser.add_argument("--no-activation-offload", action="store_true",
-                        help="Keep HP saved activations on the NPU during full native rollouts")
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument("--no-activation-offload", dest="offload_layers", action="store_const", const=0,
+                         help="Keep HP saved activations on the NPU during full native rollouts")
+    storage.add_argument("--offload-layers", type=int, help="Offload the first N decoder layers (0-40, default 40)")
     parser.add_argument("--full-rollout", action="store_true",
                         help="Use step-by-step GSM8K prompts and up to 256 new tokens before and after each update")
     parser.add_argument("--minutes", type=int, default=70)
@@ -333,8 +337,8 @@ def main():
         parser.error("--native requires train or train-check and excludes --vllm")
     if args.full_rollout and not args.native:
         parser.error("--full-rollout requires --native")
-    if args.no_activation_offload and not args.full_rollout:
-        parser.error("--no-activation-offload requires --full-rollout")
+    if args.offload_layers is not None and (not args.full_rollout or not 0 <= args.offload_layers <= 40):
+        parser.error("Activation offload settings require --full-rollout and a layer count in [0, 40]")
     if args.paged_opp and not args.native:
         parser.error("--paged-opp requires --native")
     if args.paged_opp:
@@ -371,9 +375,10 @@ def main():
             config["paged_opp"] = True
             print("Native CSA metadata package: train_smla_paged", flush=True)
         if args.full_rollout:
+            layers = 40 if args.offload_layers is None else args.offload_layers
             config.update(full_rollout=True, prompt_format="miles_chat",
-                          activation_offload=not args.no_activation_offload)
-            print(f"HP activation offload={config['activation_offload']}, AdamW on CPU", flush=True)
+                          activation_offload=layers > 0, offload_layers=layers)
+            print(f"HP activation offload={layers}/40 layers, AdamW on CPU", flush=True)
         mode = "256-token rollouts" if args.full_rollout else "short-answer rollouts"
         print(f"Native Ascend V4.1 TP1 with EP128 adapter, two updates, {mode}", flush=True)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)

@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Full Flash training with standalone vLLM sampling and explicit shard updates."""
-from contextlib import nullcontext
+from contextlib import contextmanager, ExitStack
 import gc
 import json
 import random
@@ -32,9 +32,39 @@ WIDTH = 128
 LIMIT = 12
 
 
-def activation_context(actor, device, enabled):
-    """Choose saved tensor storage independently of the CPU optimizer."""
-    return offload(actor, device) if enabled else nullcontext()
+@contextmanager
+def activation_context(actor, device, count):
+    """Spill saved tensors inside the first decoder layers, or the entire original pass at 40."""
+    stats = {"bytes": 0}
+    if count == 0:
+        yield stats
+        return
+    spill = offload(actor, device, stats=stats)
+    if count == 40:
+        with spill:
+            yield stats
+        return
+    layers = actor.model.layers
+    if len(layers) != 40 or not 0 < count < 40:
+        raise ValueError("Selective offload requires a prefix of the 40 Flash decoder layers")
+    visited = set()
+    # Enter saved_tensors_hooks only during the selected forward calls. The packed
+    # tensors retain their unpack function until backward, even after the scope exits.
+    with ExitStack() as handles, ExitStack() as active:
+        def enter(layer, _args):
+            visited.add(layer)
+            active.enter_context(spill)
+
+        def leave(_layer, _args, _output):
+            active.close()
+
+        for index in range(count):
+            layer = layers[index]
+            handles.callback(layer.register_forward_pre_hook(enter).remove)
+            handles.callback(layer.register_forward_hook(leave).remove)
+        yield stats
+        if len(visited) != count or not stats["bytes"]:
+            raise RuntimeError(f"Selective offload missed decoder activations: {len(visited)}/{count} layers")
 
 
 def short_data(meta):
@@ -83,8 +113,10 @@ def run(path, rank, device, expected, world, ep, pair):
     native = spec.get("native", False)
     full = spec.get("full_rollout", False)
     activation_offload = spec.get("activation_offload", True)
-    if not isinstance(activation_offload, bool) or (not full and not activation_offload):
-        raise ValueError("Expected boolean activation_offload, configurable only for full native rollouts")
+    offload_layers = spec.get("offload_layers", 40 if activation_offload else 0)
+    if (type(offload_layers) is not int or not 0 <= offload_layers <= 40
+            or activation_offload is not (offload_layers > 0) or (not full and offload_layers != 40)):
+        raise ValueError("Invalid activation offload settings for this rollout")
     if full and not native:
         raise ValueError("Full rollout requires native vLLM")
     width, limit = (LONG_WIDTH, LONG_LIMIT) if full else (WIDTH, LIMIT)
@@ -99,7 +131,7 @@ def run(path, rank, device, expected, world, ep, pair):
     opt = ShardedAdam(actor, pair, world_group=world)
     trials = 8 if full else 4
     if full:
-        status("offload", activation=activation_offload, optimizer="cpu")
+        status("offload", activation=activation_offload, layers=offload_layers, optimizer="cpu")
         if spec.get("prompt_format") != "miles_chat":
             raise RuntimeError("Expected a Miles chat run manifest")
         tok, entries = dataset(meta, count=trials * 32, chat=True)
@@ -186,7 +218,7 @@ def run(path, rank, device, expected, world, ep, pair):
         actor.train()
         if trace is not None:
             trace.attach(actor, native=False)
-        with activation_context(actor, device, activation_offload):
+        with activation_context(actor, device, offload_layers) as spill:
             begin = len(prompt) - 1
             logits = actor(input_ids=tokens.to(device), use_cache=False,
                            logits_to_keep=slice(begin, begin + n)).logits[0].float()
@@ -207,7 +239,8 @@ def run(path, rank, device, expected, world, ep, pair):
                 raise RuntimeError("Invalid importance ratio")
             loss = -torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.2) * advantage).sum() * (256 / total)
             if full:
-                status("hp_forward", version=version, allocated_gib=torch.npu.memory_allocated() / 2**30)
+                status("hp_forward", version=version, allocated_gib=torch.npu.memory_allocated() / 2**30,
+                       reserved_gib=torch.npu.memory_reserved() / 2**30, offloaded_gib=spill["bytes"] / 2**30)
                 forward_done = time.monotonic()
             loss.backward()
         if full:
@@ -221,6 +254,7 @@ def run(path, rank, device, expected, world, ep, pair):
                       advantage=advantage, engine=backend, seed=seed)
         if full:
             record.update(full_rollout=True, prompt_format=spec["prompt_format"], activation_offload=activation_offload,
+                          offload_layers=offload_layers, offloaded_bytes=spill["bytes"],
                           response=tok.decode(ids, skip_special_tokens=True))
         (output / f"step-{version + 1}-rank-{rank}.json").write_text(json.dumps(record))
         del loss, logits, ratio, scores
@@ -263,7 +297,7 @@ def run(path, rank, device, expected, world, ep, pair):
             report.update(rollout_s=generated-started, release_rescore_backward_s=backward_done-generated,
                           optimizer_s=updated-backward_done, publish_check_s=checked-updated)
             if full:
-                report["activation_offload"] = activation_offload
+                report.update(activation_offload=activation_offload, offload_layers=offload_layers)
                 status("timing", version=opt.version, release_s=released-generated,
                        forward_loss_s=forward_done-released, backward_s=gradients_ready-forward_done,
                        record_cleanup_s=backward_done-gradients_ready, publish_s=published-updated,

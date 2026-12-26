@@ -33,13 +33,40 @@ class TestRollout(unittest.TestCase):
         actor = torch.nn.Linear(3, 1)
         device = torch.device("cpu")
         with patch.object(ds41_vtrain, "offload") as spill:
-            with ds41_vtrain.activation_context(actor, device, False):
+            with ds41_vtrain.activation_context(actor, device, 0):
                 actor(torch.ones(1, 3)).sum().backward()
             spill.assert_not_called()
             torch.testing.assert_close(actor.weight.grad, torch.ones_like(actor.weight))
-            with ds41_vtrain.activation_context(actor, device, True):
+            with ds41_vtrain.activation_context(actor, device, 40) as stats:
                 spill.return_value.__enter__.assert_called_once()
-            spill.assert_called_once_with(actor, device)
+            spill.assert_called_once_with(actor, device, stats=stats)
+
+    def test_selective_activation_storage(self):
+        with patch.dict(sys.modules, ds41_hp_probe=Mock()):
+            from ds41_vtrain import activation_context
+
+        actor = torch.nn.Module()
+        actor.model = torch.nn.Module()
+        layers = torch.nn.ModuleList(torch.nn.ReLU() for _ in range(40))
+        actor.model.layers = layers
+        x = torch.linspace(-1, 1, 65536, requires_grad=True)
+        unit = x.numel() * x.element_size()
+        for count in (0, 12, 40):
+            with activation_context(actor, x.device, count) as stats:
+                y = x
+                for i, layer in enumerate(layers):
+                    y = layer(y)
+                    self.assertEqual(stats["bytes"], min(i + 1, count) * unit)
+                loss = y.relu().sum()
+            self.assertEqual(stats["bytes"], (41 if count == 40 else count) * unit)
+            grad, = torch.autograd.grad(loss, x)
+            torch.testing.assert_close(grad, (x > 0).float(), rtol=0, atol=0)
+
+        with self.assertRaisesRegex(RuntimeError, "forward failed"):
+            with activation_context(actor, x.device, 12):
+                layers[0].forward = Mock(side_effect=RuntimeError("forward failed"))
+                layers[0](x)
+        self.assertFalse(any(m._forward_pre_hooks or m._forward_hooks for m in layers))
 
     def test_miles_single_turn(self):
         with patch.dict(sys.modules, ds41_hp_probe=Mock()):

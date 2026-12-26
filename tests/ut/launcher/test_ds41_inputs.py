@@ -102,6 +102,9 @@ class TestInputs(unittest.TestCase):
             worker.write_bytes(b"[rank3]: RuntimeError: NPU out of memory. Tried to allocate 100 MiB\n")
             with self.assertRaisesRegex(SystemExit, "node11.log.*NPU out of memory"):
                 launcher.monitor("test", "example", root, training=True)
+            worker.write_bytes(b"NPU out of memory. NPUWorkspaceAllocator tried to allocate 2.49 GiB\n")
+            with self.assertRaisesRegex(SystemExit, "node11.log.*2.49 GiB"):
+                launcher.monitor("test", "example", root, training=True)
 
     def test_activation_offload_manifest(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -116,7 +119,8 @@ class TestInputs(unittest.TestCase):
             template.write_text(json.dumps(_template(root)), encoding="utf-8")
             args = ["launcher", "train-check", "--model", str(model), "--data", str(data), "--meta", str(root),
                     "--template", str(template), "--native", "--full-rollout"]
-            for flags, enabled in (([], True), (["--no-activation-offload"], False)):
+            for flags, layers in (([], 40), (["--no-activation-offload"], 0), (["--offload-layers", "0"], 0),
+                                  (["--offload-layers", "12"], 12), (["--offload-layers", "40"], 40)):
                 with patch.object(launcher, "ROOT", root), patch.object(sys, "argv", args + flags), \
                         patch.object(ds41_preflight, "checkpoint"), patch.object(ds41_preflight, "parquet"), \
                         patch.object(launcher, "prepare_training", return_value={}), \
@@ -125,8 +129,13 @@ class TestInputs(unittest.TestCase):
                 kube.assert_called_once()
                 path = Path(kube.call_args.args[-1]).with_name("probe.json")
                 spec = json.loads(path.read_bytes())
-                self.assertIs(spec["activation_offload"], enabled)
+                self.assertIs(spec["activation_offload"], layers > 0)
+                self.assertEqual(spec["offload_layers"], layers)
                 self.assertTrue(spec["full_rollout"] and spec["native"] and spec["vllm"])
+            for flags in (["--offload-layers", "-1"], ["--offload-layers", "41"],
+                          ["--no-activation-offload", "--offload-layers", "12"]):
+                with patch.object(sys, "argv", args + flags), patch("sys.stderr"), self.assertRaises(SystemExit):
+                    launcher.main()
 
     def test_check_only(self) -> None:
         with tempfile.TemporaryDirectory() as folder:

@@ -33,11 +33,23 @@ case "${DS41_PAGED_OPP:-0}" in
     1) train_flags+=(--paged-opp) ;;
     *) echo 'DS41_PAGED_OPP must be 0 or 1' >&2; exit 2 ;;
 esac
-case "${DS41_ACTIVATION_OFFLOAD-1}" in
-    0) train_flags+=(--no-activation-offload) ;;
-    1) ;;
-    *) echo 'DS41_ACTIVATION_OFFLOAD must be 0 or 1' >&2; exit 2 ;;
-esac
+if [[ -v DS41_OFFLOAD_LAYERS ]]; then
+    if [[ -v DS41_ACTIVATION_OFFLOAD ]]; then
+        echo 'Set only one of DS41_OFFLOAD_LAYERS and DS41_ACTIVATION_OFFLOAD' >&2
+        exit 2
+    fi
+    if [[ ! $DS41_OFFLOAD_LAYERS =~ ^([0-9]|[1-3][0-9]|40)$ ]]; then
+        echo 'DS41_OFFLOAD_LAYERS must be an integer from 0 to 40' >&2
+        exit 2
+    fi
+    train_flags+=(--offload-layers "$DS41_OFFLOAD_LAYERS")
+else
+    case "${DS41_ACTIVATION_OFFLOAD-1}" in
+        0) train_flags+=(--no-activation-offload) ;;
+        1) ;;
+        *) echo 'DS41_ACTIVATION_OFFLOAD must be 0 or 1' >&2; exit 2 ;;
+    esac
+fi
 namespace=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["metadata"]["namespace"])' "$template")
 mkdir -p logs
 log=$(mktemp "logs/ds41-rollout-$(date +%Y%m%d-%H%M%S)-XXXXXX")

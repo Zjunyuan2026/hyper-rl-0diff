@@ -98,6 +98,12 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
             if full:
                 check(record.get("activation_offload", True) is report.get("activation_offload", True),
                       label + " wrong activation offload mode")
+                check(record.get("offload_layers") == report.get("offload_layers"),
+                      label + " wrong offload layer count")
+                if "offload_layers" in report:
+                    copied = record.get("offloaded_bytes")
+                    check(type(copied) is int and copied >= 0 and (copied > 0) == (report["offload_layers"] > 0),
+                          label + " unexpected offload volume")
             if prompt_format is not None:
                 prefix = record["tokens"][:record["prompt_length"]]
                 check(full and prompt_format == "miles_chat" and prefix[:2] == [0, 128803] and
@@ -199,6 +205,10 @@ def audit(folder, meta=None):
         mode = spec.get("activation_offload", True)
         check(isinstance(mode, bool) and all(r.get("activation_offload", True) is mode for r in reports),
               "Activation offload mode differs from manifest")
+        layers = spec.get("offload_layers")
+        if layers is not None:
+            check(type(layers) is int and 0 <= layers <= 40 and mode == (layers > 0), "Invalid offload layer count")
+        check(all(r.get("offload_layers") == layers for r in reports), "Offload depth differs from manifest")
     if spec.get("vllm"):
         audit_publications((folder / "runs/probe/node0.log").read_text(encoding="utf-8", errors="replace"), reports,
                            native=spec.get("native", False))

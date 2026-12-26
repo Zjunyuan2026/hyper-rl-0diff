@@ -51,6 +51,8 @@ class TestAudit(unittest.TestCase):
                                      "post_formatted=2 post_correct=0")
             with self.assertRaisesRegex(ValueError, "wrong activation offload mode"):
                 audit_step(folder, dict(report, activation_offload=False), 2, 2, 2, inputs, full=True)
+            with self.assertRaisesRegex(ValueError, "wrong offload layer count"):
+                audit_step(folder, dict(report, offload_layers=12), 2, 2, 2, inputs, full=True)
             for change in (dict(version=1), dict(tokens=[1, 32]), dict(tokens=[32, 33]), dict(tokens=[-1, 1]),
                            dict(response="#### 31"), dict(sampled=[-1]), dict(seed=0)):
                 path.write_text(json.dumps({**post, **change}), encoding="utf-8")

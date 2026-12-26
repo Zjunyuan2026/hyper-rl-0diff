@@ -125,14 +125,17 @@ def train_forward(model, tokens, length, count, device):
     return logits.log_softmax(-1).gather(1, selected).flatten()
 
 
-def offload(model, device):
+def offload(model, device, *, stats=None):
     """Keep model storage resident and spill large saved activations during the training pass."""
     resident = {p.untyped_storage().data_ptr() for p in model.parameters()}
 
     def pack(x):
         if x.device.type != device.type or x.numel() < 65536 or x.untyped_storage().data_ptr() in resident:
             return False, x.detach()
-        return True, x.detach().cpu()
+        saved = x.detach().cpu()
+        if stats is not None:
+            stats["bytes"] += saved.numel() * saved.element_size()
+        return True, saved
 
     def unpack(item):
         spilled, x = item
