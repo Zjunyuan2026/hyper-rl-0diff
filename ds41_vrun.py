@@ -20,9 +20,14 @@ import sys
 import tempfile
 
 
-def configure_native_opp():
+def configure_native_opp(*, isolate=False):
     """Register paged kernels before CANN initialization, after HP's training operators."""
     vendor = "/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
+    if isolate:
+        # Only for the inference-only control process. HP needs the training ABI for backward.
+        for key in ("ASCEND_CUSTOM_OPP_PATH", "LD_LIBRARY_PATH"):
+            if key in os.environ:
+                os.environ[key] = ":".join(p for p in os.environ[key].split(":") if "/train_smla_v1/" not in p)
     paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(":")
     if vendor not in paths:
         os.environ["ASCEND_CUSTOM_OPP_PATH"] = ":".join(filter(None, [*paths, vendor]))
@@ -35,7 +40,7 @@ def _init_local_group(dist) -> None:
     dist.init_process_group("hccl", store=store, rank=0, world_size=1)
 
 
-def initialize():
+def initialize(*, inference_probe=False):
     rank, local, size = (int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
     host, port = os.environ["MASTER_ADDR"], int(os.environ["MASTER_PORT"]) + 7
     os.environ.update(ASCEND_RT_VISIBLE_DEVICES=str(local), VLLM_ENABLE_V1_MULTIPROCESSING="0",
@@ -49,13 +54,14 @@ def initialize():
     from ds41_vengine import topology
     from hyper_rl.unified_execution.batch_invariant import initialize_batch_invariant
     from hyper_rl.unified_execution.models.deepseek_v41.builder import select_backends
-    import cann_ops_transformer  # noqa: F401
+    if not inference_probe:
+        import cann_ops_transformer  # noqa: F401
 
     device = torch.device("npu", 0)
     torch.npu.set_device(device)
     _init_local_group(dist)
     policy = initialize_batch_invariant({})
-    expected = select_backends(fused=True, indexer="cann", attention="cann")
+    expected = None if inference_probe else select_backends(fused=True, indexer="cann", attention="cann")
     if policy["level"] != 3:
         raise RuntimeError("Level 3 required")
     all_ranks, ep, pair = topology(host, port, rank, size)
@@ -63,6 +69,9 @@ def initialize():
         raise RuntimeError("Inconsistent HCCL member rank")
     if rank == 0:
         print("FLASH HCCL", size, ep.size(), pair.size(), flush=True)
+    if inference_probe:
+        print("NATIVE OPP isolated", os.environ.get("ASCEND_CUSTOM_OPP_PATH"), flush=True)
+        return rank, device, expected, all_ranks, ep, pair
     # Bind the continuous forward, metadata and gradient APIs before loading vLLM's paged vendor.
     from hyper_parallel.components.ops.impl.dsa._sparse_flash_mla import sparse_flash_mla
     q = torch.zeros(1, 16, 128, 512, dtype=torch.bfloat16, device=device, requires_grad=True)

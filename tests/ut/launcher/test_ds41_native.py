@@ -24,7 +24,7 @@ from unittest.mock import patch
 import torch
 
 from ds41_native import LayerTrace, LocalExperts, Rows, _causal_indices, _read_pages, _separate_pages
-from ds41_native import native_config, preserve_cache_pages
+from ds41_native import _device_rows, _single_query, native_config, preserve_cache_pages
 from ds41_native import release_weights, transfer
 from ds41_vrun import configure_native_opp
 
@@ -54,6 +54,29 @@ class TestNative(unittest.TestCase):
         cache = torch.arange(48).view(3, 8, 1, 2)[:, :4]
         rows = _read_pages(cache, torch.tensor([[2, 0]]), 6)
         self.assertEqual(rows.flatten().tolist(), list(range(32, 40)) + [0, 1, 2, 3])
+        table = torch.tensor([[-1, 2, 0]])
+        self.assertTrue(torch.equal(_read_pages(cache, table, 10, 6), rows[2:]))
+        self.assertTrue(torch.equal(_read_pages(cache, table, 8, 4), rows[:4]))
+        with self.assertRaises(ValueError):
+            _read_pages(cache, table, 10, 3)
+        with self.assertRaises(ValueError):
+            _read_pages(cache, table, 10, 10)
+
+    def test_device_attention_probe(self):
+        cache = torch.arange(48).reshape(3, 8, 1, 2)[:, :4]
+        table = torch.tensor([[-1, 2, 0]], dtype=torch.int32)
+        self.assertTrue(torch.equal(_device_rows(cache, table, 6, 10), _read_pages(cache, table, 10, 6)))
+        with self.assertRaises(ValueError):
+            _device_rows(cache, table, 3, 6)
+        q = torch.zeros(1, 2, 2, dtype=torch.bfloat16)
+        q[0, 1, 0] = 2
+        raw, cmp = torch.eye(2).chunk(2)
+        output = _single_query(q, raw, cmp, torch.tensor([0., 1.]), 0.5)
+        self.assertEqual(output.dtype, q.dtype)
+        expected = torch.tensor([[[0., 0., 0.], [1., 0., 1.]]]).softmax(-1)[:, :, :2]
+        self.assertTrue(torch.equal(output, expected.to(q.dtype)))
+        with self.assertRaises(ValueError):
+            _single_query(q.expand(2, -1, -1), raw, cmp, torch.zeros(2), 1.)
 
     def test_cache_probe_preserves_or_removes_stride(self):
         class Plane(torch.nn.Module):
@@ -102,6 +125,16 @@ class TestNative(unittest.TestCase):
             train, multi, vendor = os.environ["ASCEND_CUSTOM_OPP_PATH"].split(":")
             self.assertEqual((train, multi), ("train", "multi"))
             self.assertTrue(vendor.endswith("/_cann_ops_custom/vendors/custom_transformer"))
+
+    def test_isolated_paged_probe(self):
+        train = "/tmp/train_smla_v1/opp/vendors/custom_transformer"
+        with patch.dict(os.environ, {"ASCEND_CUSTOM_OPP_PATH": train + ":multi",
+                                     "LD_LIBRARY_PATH": "base:" + train + "/op_api/lib"}):
+            configure_native_opp(isolate=True)
+            multi, vendor = os.environ["ASCEND_CUSTOM_OPP_PATH"].split(":")
+            self.assertEqual(multi, "multi")
+            self.assertTrue(vendor.endswith("/_cann_ops_custom/vendors/custom_transformer"))
+            self.assertEqual(os.environ["LD_LIBRARY_PATH"], "base")
 
     def test_routing_bias_only_affects_selection(self):
         gate = torch.nn.Linear(1, 384, bias=False)

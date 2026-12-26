@@ -22,9 +22,11 @@ import tempfile
 
 if __name__ == "__main__":
     import os
+    import sys
     from ds41_vrun import configure_native_opp
     os.environ["ASCEND_RT_VISIBLE_DEVICES"] = os.environ["LOCAL_RANK"]
-    configure_native_opp()
+    compare_opp = "--compare-opp" in sys.argv[2:]
+    configure_native_opp(isolate=compare_opp and os.environ["LOCAL_RANK"] == "1")
 
 import torch
 from torch import nn
@@ -463,23 +465,49 @@ def _causal_indices(tokens: int, length: int, ratio: int, topk: int, device: tor
     return torch.where(columns[None] < (ends[:, None] // ratio), columns[None], -1)
 
 
-def _read_pages(cache: torch.Tensor, table: torch.Tensor, length: int) -> torch.Tensor:
-    """Materialize the logical rows of a single request on CPU for diagnostics."""
-    count = (length + cache.shape[1] - 1) // cache.shape[1]
-    pages = table[0, :count].cpu().tolist()
-    if len(pages) != count or not all(0 <= page < cache.shape[0] for page in pages):
+def _read_pages(cache: torch.Tensor, table: torch.Tensor, length: int, start: int = 0) -> torch.Tensor:
+    """Read only the visible logical rows of one request, skipping evicted SWA pages."""
+    if not 0 <= start < length:
+        raise ValueError(f"Invalid cache range [{start}, {length})")
+    page_size = cache.shape[1]
+    first, offset = divmod(start, page_size)
+    end = (length + page_size - 1) // page_size
+    pages = table[0, first:end].cpu().tolist()
+    if len(pages) != end - first or not all(0 <= page < cache.shape[0] for page in pages):
         raise ValueError(f"Bad page table {pages} for {length} rows")
-    return torch.cat([cache[p].detach().cpu() for p in pages])[:length].reshape(length, -1).float()
+    rows = torch.cat([cache[p].detach().cpu() for p in pages])
+    return rows[offset:offset + length - start].reshape(length - start, -1).float()
 
 
-def _compare_attention(engine: NativeEngine, rank: int) -> None:
+def _device_rows(cache, table, start, end):
+    """Gather a short unpadded range on device, including non-contiguous cache planes."""
+    if not 0 <= start < end or cache.ndim != 4 or cache.shape[2] != 1:
+        raise ValueError("Invalid single-head cache interval")
+    slots = torch.arange(start, end, dtype=torch.long, device=cache.device)
+    pages = table[0].index_select(0, slots // cache.shape[1]).long()
+    if not ((pages >= 0) & (pages < len(cache))).all().item():
+        raise ValueError("Invalid page in active cache interval")
+    return cache[pages, slots % cache.shape[1], 0, :]
+
+
+def _single_query(q, raw, compressed, sink, scale):
+    """Probe the last token without the fused single-query kernel."""
+    if q.ndim != 3 or q.shape[0] != 1 or q.shape[1] != sink.numel():
+        raise ValueError("Expected one TND query and one sink per head")
+    keys = torch.cat((raw, compressed)).float()
+    scores = q[0].float() @ keys.T * scale
+    weights = torch.cat((scores, sink.float().reshape(-1, 1)), dim=1).softmax(dim=1)
+    return (weights[:, :-1].contiguous() @ keys).to(q.dtype).unsqueeze(0)
+
+
+def _compare_attention(engine: NativeEngine, rank: int, compare_opp: bool) -> None:
     """Use the same native attention op with vendor selection and exhaustive short-context selection."""
     from unittest.mock import patch
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl
 
     original = AscendDSAV41Impl._forward_attention
     decode = {}
-    mode = "all-keys" if rank else "vendor"
+    mode = ("isolated" if rank else "combined") if compare_opp else ("all-keys" if rank else "vendor")
 
     def run(impl, attn, q, metadata, compressed_indices, *, source_cache=None):
         ratio = impl.role.compress_ratio
@@ -487,12 +515,13 @@ def _compare_attention(engine: NativeEngine, rank: int) -> None:
             return original(impl, attn, q, metadata, compressed_indices, source_cache=source_cache)
         length = int(metadata.swa.seq_lens[0])
         ids = compressed_indices
-        if rank:
+        if mode == "all-keys":
             ids = _causal_indices(q.shape[0], length, ratio, impl.topology.index_topk, q.device)
         out = original(impl, attn, q, metadata, ids, source_cache=source_cache)
-        if ".layers.2." not in impl.prefix or length > 128:
+        if ".layers.2." not in impl.prefix:
             return out
-        raw = _read_pages(attn.dsa_attn.swa_cache_layer.kv_cache[0], metadata.swa.block_table, length)
+        start = max(0, length - attn.window_size)
+        raw = _read_pages(attn.dsa_attn.swa_cache_layer.kv_cache[0], metadata.swa.block_table, length, start)
         cmp = _read_pages(attn.long_kv_cache.kv_cache[0], metadata.attention.block_table, length // ratio)
         query = q[-1].reshape(-1, raw.shape[-1]).float().cpu()
         native = out[-1].reshape_as(query).float().cpu()
@@ -505,7 +534,7 @@ def _compare_attention(engine: NativeEngine, rank: int) -> None:
         coverage = sorted(x for x in selected if x >= 0) == list(range(len(cmp)))
 
         def cos(x, y):
-            return round(F.cosine_similarity(x.flatten(), y.flatten(), dim=0).item(), 6)
+            return round(F.cosine_similarity(x.flatten().double(), y.flatten().double(), dim=0).item(), 6)
 
         quality = cos(native, reference)
         if len(q) == 1:
@@ -520,11 +549,31 @@ def _compare_attention(engine: NativeEngine, rank: int) -> None:
     with patch.object(AscendDSAV41Impl, "_forward_attention", run):
         _compare_positions(engine, mode)
 
+    def explicit(impl, attn, q, metadata, compressed_indices, *, source_cache=None):
+        ratio = impl.role.compress_ratio
+        if not ratio or len(q) != 1:
+            return original(impl, attn, q, metadata, compressed_indices, source_cache=source_cache)
+        length = int(metadata.swa.seq_lens[0])
+        if metadata.swa.num_reqs != 1 or ratio not in (1, 2) or length // ratio > impl.topology.index_topk:
+            raise ValueError("Probe requires a single request with complete compressed history")
+        if source_cache is None:
+            from vllm.forward_context import get_forward_context
+            source_cache = get_forward_context().no_compile_layers[impl.long_kv_source_prefix].kv_cache[0]
+        raw = _device_rows(attn.dsa_attn.swa_cache_layer.kv_cache[0], metadata.swa.block_table,
+                           max(0, length - attn.window_size), length)
+        cmp = _device_rows(source_cache, metadata.attention.block_table, 0, length // ratio)
+        return _single_query(q, raw, cmp, attn.attn_sink, attn.softmax_scale)
 
-def probe(meta: Path, pages=False, attention=False) -> None:
+    if mode in ("combined", "all-keys"):
+        with patch.object(AscendDSAV41Impl, "_forward_attention", explicit):
+            _compare_positions(engine, "explicit-decode")
+
+
+def probe(meta: Path, pages=False, attention=False, compare_opp=False) -> None:
     """Exercise native layout on a single Die. Synthetic values never enter the real job."""
     from ds41_vrun import initialize
-    rank, device, *_ = initialize()
+    import os
+    rank, device, *_ = initialize(inference_probe=compare_opp and os.environ["LOCAL_RANK"] == "1")
     from ds41_model import skeleton
     from ds41_experts import shard_experts
 
@@ -544,15 +593,15 @@ def probe(meta: Path, pages=False, attention=False) -> None:
         torch.manual_seed(41)
         for p in actor.parameters():
             p.zero_()
-        if pages or attention:
+        if pages or attention or compare_opp:
             for name, param in actor.named_parameters():
                 if "norm" in name and name.endswith(".weight"):
                     param.fill_(1)
                 elif "embed_tokens.weight" in name or (".self_attn." in name and param.ndim == 2):
                     param.normal_(0, 0.01)
             engine = NativeEngine(meta, None, None, actor, rank, capacity=384)
-            if attention:
-                _compare_attention(engine, rank)
+            if attention or compare_opp:
+                _compare_attention(engine, rank, compare_opp)
             else:
                 compare_pages(engine, rank)
             engine.release()
@@ -580,5 +629,5 @@ def probe(meta: Path, pages=False, attention=False) -> None:
 
 
 if __name__ == "__main__":
-    import sys
-    probe(Path(sys.argv[1]), pages="--compare-pages" in sys.argv[2:], attention="--compare-attention" in sys.argv[2:])
+    probe(Path(sys.argv[1]), pages="--compare-pages" in sys.argv[2:],
+          attention="--compare-attention" in sys.argv[2:], compare_opp=compare_opp)

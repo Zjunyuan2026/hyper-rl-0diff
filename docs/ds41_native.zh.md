@@ -97,6 +97,20 @@ source scripts/ds41_hp_env.sh && timeout -k 10s 190s torchrun --standalone --npr
 
 两颗 Die 都先测引擎默认分配的缓存（`shared`），再单独分配长上下文 KV（`long`），最后分开长上下文 KV、滑动窗口和压缩器状态（`all`）。第一颗保留原始步幅（`strided`），第二颗使用连续布局（`compact`）。此探针只用于诊断，不代表真实权重下的正确率。
 
+在相同开发环境中，可进一步检查首个压缩注意力层的分页算子。
+
+```bash
+source scripts/ds41_hp_env.sh && timeout -k 8s 185s torchrun --standalone --nproc-per-node=2 ds41_native.py "$META" --compare-attention
+```
+
+`NATIVE ATTENTION` 对比第 2 层同一位置的增量解码与整段预填充。第一颗 Die 保留原生索引（`vendor`），第二颗枚举全部可见的压缩键（`all-keys`）。`coverage` 检查索引是否恰好覆盖历史，`op_vs_ref` 依次给出增量解码和预填充的算子输出与 CPU FP32 复算的余弦相似度。复算按实际页表读取滑窗 KV 和压缩 KV，并将每个头的 sink 纳入 softmax 分母。
+
+在 A3 上，独立分配缓存或改成连续布局后，第 2 层差异仍出现。使用 `5bc2e79` 检查总长度 76 和 77 时，原生索引均覆盖全部可见压缩键，两条路径的查询、原始 KV、压缩 KV 和 CPU 参考输出余弦均约为 1。原生预填充与参考的余弦约为 1，原生增量解码分别为 0.656661 和 0.890780。枚举全部可见压缩键后，增量解码分别为 0.692468 和 0.890780。结果将偏差缩小到单步压缩注意力调用，尚不能区分元数据、算子包和内核实现。
+
+第二颗 Die 还会运行 `explicit-decode` 对照。它只在探针进程内对带压缩历史的单 token 查询使用设备端矩阵乘法和 softmax，预填充仍调用原生算子。比较输出中的长度为提示长度，`NATIVE ATTENTION` 的长度则含首个生成 token。该对照不会改变训练脚本的解码路径。
+
+把上述参数换成 `--compare-opp`，两颗 Die 都使用原生索引。第一颗使用训练和推理共存的环境（`combined`），随后运行 `explicit-decode`。第二颗在导入 PyTorch 前移除训练包的自定义算子和动态库路径，跳过 HP 训练算子预热（`isolated`）。不能直接把推理包排到训练包前面，实测该顺序会在 HP 预热阶段拒绝无压缩 KV 时的 `cmp_ratio=1`。
+
 ## 复跑短回答与单独审计
 
 先按基线文档准备模板、元数据和模型。管理机使用已验证的代码或其兼容后续版本。下列 Bash 命令每行可单独复制，先在仓库根目录按实际情况替换元数据目录和调度区域。时间限制是资源保护上限。
