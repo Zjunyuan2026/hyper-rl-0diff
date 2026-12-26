@@ -33,27 +33,61 @@ with tarfile.open(sys.argv[1], "r:gz") as archive:
     archive.extractall(sys.argv[2], filter="data")' "$src" "$work"
     src="$work/ops-transformer-0b080751.git"
 fi
-git -C "$src" cat-file -e "$rev^{commit}"
+src=$(realpath "$src")
+repo=(git -c "safe.directory=$src" -C "$src")
+"${repo[@]}" cat-file -e "$rev^{commit}"
 mkdir "$work/source"
 # Only PNG documentation figures use LFS at the pinned revision.
-GIT_LFS_SKIP_SMUDGE=1 git -C "$src" archive "$rev" | tar -x -C "$work/source"
+GIT_LFS_SKIP_SMUDGE=1 "${repo[@]}" archive "$rev" \
+    attention/sparse_flash_mla{,_grad}_metadata/op_kernel_aicpu \
+    attention/sparse_flash_mla/op_host/sparse_flash_mla_tiling.cpp \
+    attention/sparse_flash_mla/op_kernel/{sparse_flash_mla_kernel_metadata.h,arch35/common/smla_metadata_common.h} \
+    attention/sparse_flash_mla_grad/op_kernel/sparse_flash_mla_grad_metadata.h \
+    attention/common/op_kernel/aicpu_common.h | tar -x -C "$work/source"
+git -C "$work/source" init -q
 series=$(python -B -m hyper_rl.unified_execution.patches train-paged --check "$work/source")
 mapfile -t patches <<< "$series"
 git -C "$work/source" -c core.whitespace=cr-at-eol apply "${patches[@]}"
-(
-    cd "$work/source"
-    bash build.sh --opkernel_aicpu --soc=ascend910_93 --ops=sparse_flash_mla_metadata,sparse_flash_mla_grad_metadata -j4
-    cmake --build build --target cust_aicpu_kernels --parallel 4
-)
-new="$work/source/build/libtransformer_aicpu_kernels.so"
+impl="$base/vendors/custom_transformer/op_impl"
+header=sparse_flash_mla/op_kernel/sparse_flash_mla_kernel_metadata.h
+cmp "$work/source/attention/$header" "$impl/ai_core/tbe/custom_transformer_impl/ascendc/$header"
+python -B -c 'import json,sys
+names = set(json.load(open(sys.argv[1])))
+if names != {"SparseFlashMlaMetadata", "SparseFlashMlaGradMetadata"}:
+    raise SystemExit(f"Unexpected training AICPU operators: {sorted(names)}")' "$impl/cpu/config/cust_aicpu_kernel.json"
+
+# Mirror the pinned AICPU CMake target without building unrelated AICore kernels or fetching dependencies.
+cann=${DS41_CANN_ROOT:-/usr/local/Ascend/cann}
+cxx="$cann/toolkit/toolchain/hcc/bin/aarch64-target-linux-gnu-g++"
+includes=()
+for dir in "$cann"/{pkg_inc,include}/aicpu_common/context{,/common,/cpu_proto,/utils} \
+           "$cann"/include/{experiment,experiment/cce,experiment/msprof,experiment/datagw/aicpu/common,aicpu} \
+           "$cann"/{pkg_inc,pkg_inc/aicpu,include,include/securec,include/experiment/runtime}; do
+    if [[ -d "$dir" ]]; then includes+=("-I$dir"); fi
+done
+libs=()
+for name in libaicpu_context.a libbase_ascend_protobuf.a; do
+    path="$cann/ops_base/lib64/$name"
+    if [[ ! -s "$path" ]]; then path="$cann/lib64/$name"; fi
+    libs+=("$path")
+done
+new="$work/libtransformer_aicpu_kernels.so"
+"$cxx" -std=c++17 -O2 -fstack-protector-all -fvisibility-inlines-hidden -fvisibility=hidden \
+    -fno-common -fPIC -D_FORTIFY_SOURCE=2 -D_GLIBCXX_USE_CXX11_ABI=1 -Dgoogle=ascend_private \
+    -DDISABLE_COMPILE_V1 -DNDEBUG "${includes[@]}" -shared \
+    "$work/source"/attention/sparse_flash_mla{,_grad}_metadata/op_kernel_aicpu/*_aicpu.cpp \
+    -Wl,--whole-archive "${libs[@]}" -Wl,--no-whole-archive -Wl,-Bsymbolic \
+    -Wl,--exclude-libs=libbase_ascend_protobuf.a -s -o "$new"
 for op in SparseFlashMlaMetadata SparseFlashMlaGradMetadata; do
     grep -aFq "$op" "$new" || { echo "Missing $op in $new" >&2; exit 1; }
 done
 stage=$(mktemp -d "$private/.train-paged.XXXXXXXX")
 trap 'rm -rf -- "$work" "$stage"' EXIT
-cp -RL "$base" "$stage/opp"
+cp -RL --preserve=mode "$base" "$stage/opp"
 install -m 755 "$new" "$stage/opp/$lib"
 sha256sum "$stage/opp/$lib" | cut -d' ' -f1 > "$stage/metadata.sha256"
+chmod 644 "$stage/metadata.sha256"
+chmod --reference="$base" "$stage"
 mv -nT "$stage" "$target"
 test ! -d "$stage" || { echo "Concurrent build at $target" >&2; exit 1; }
 trap 'rm -rf -- "$work"' EXIT
