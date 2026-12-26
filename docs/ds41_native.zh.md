@@ -4,13 +4,15 @@
 
 ## 一条命令运行完整回答
 
-在已经准备好 Miles、GSM8K、元数据和作业模板的管理机上，从仓库根目录执行。默认申请 16 台 A3，训练和推理共用 256 个 Die。运行期间保持终端开启，并保持工作树不变。
+在已经准备好 Miles、GSM8K、元数据和作业模板的管理机上，从仓库根目录执行。先按下文验证独立的 `train_smla_paged` 包。以下训练命令申请 16 台 A3，训练和推理共用 256 个 Die。运行期间保持终端开启，并保持工作树不变。
 
 ```bash
-bash scripts/ds41_rollout.sh
+DS41_PAGED_OPP=1 bash scripts/ds41_rollout.sh
 ```
 
-只检查输入和服务端模板可执行 `bash scripts/ds41_rollout.sh train-check`。换环境时可在命令前指定 `MODEL`、`DATA`、`META`、`TEMPLATE`、`ZONE`、`MINUTES` 和 `AUDIT_POD`。默认监控上限 55 分钟，另计回收和审计耗时。管理机缺少 PyArrow 或 tokenizers 时，脚本使用已有开发 Pod 的 `/repo` 只读复算，要求该 Pod 能读到同一仓库及其下的元数据。脚本不会新建或删除开发 Pod。
+省略 `DS41_PAGED_OPP=1` 会继续使用旧训练包，该配置在 A3 上出现过原生解码偏差。新包仅用于显式选择的原生作业。`train --vllm` 的短回答 0diff 基线仍使用原包。
+
+只检查输入和服务端模板可执行 `DS41_PAGED_OPP=1 bash scripts/ds41_rollout.sh train-check`。换环境时可在命令前指定 `MODEL`、`DATA`、`META`、`TEMPLATE`、`ZONE`、`MINUTES` 和 `AUDIT_POD`。默认监控上限 55 分钟，另计回收和审计耗时。管理机缺少 PyArrow 或 tokenizers 时，脚本使用已有开发 Pod 的 `/repo` 只读复算，要求该 Pod 能读到同一仓库及其下的元数据。脚本不会新建或删除开发 Pod。
 
 每批使用 32 道 GSM8K 训练题，每题采样 8 条回答。提示要求逐步求解并用 `#### NUMBER` 结束，最多 128 个提示 token 和 256 个新 token。为保持 EP 集合通信次数一致，各 rank 执行相同长度的生成，回答和训练动作只保留到首个 EOS（含 EOS）。没有 EOS 时保留 256 个新 token，可能截断解题过程。全批奖励无组内差异时跳过该批，最多尝试八批，必须完成两次有效更新。
 
@@ -38,7 +40,13 @@ python -B -c 'import json,sys,pathlib; d,s,r=sys.argv[1:]; a,b=[json.loads((path
 
 带 `--meta` 的审计会输出 `paired responses`。其中 `train_formatted` 和 `post_formatted` 分别统计训练采样、发布后回答在末尾 300 个字符中可提取数字答案的条数，`train_correct` 和 `post_correct` 统计与原题标准答案相符的条数。两次回答使用相同题目和种子。发布后的分数只用于诊断，不影响训练。
 
-## 2026-12-26 A3 完整回答验证记录
+## 2026-12-26 A3 原生解码修复验证
+
+提交 `812a642` 在两颗 A3 开发 Die 上通过 `check-native`，用时 2 分 9 秒。`FLASH continuous API ready` 显示训练和推理共用的进程已加载 `train_smla_paged`。两颗 Die 都通过了 64 头的原生 KV 可见性检查（比例 1、2）和 HP 连续注意力前向、反向检查（比例 0、1、2）。
+
+原生第 2 层在长度 76、77、130 上的解码与预填充各自对 CPU 参考的余弦相似度均为 0.999999，9 个抽查层均通过。此项使用合成权重。仍需用 Miles 真实权重检验两步训练的 LogP 差异和 GSM8K 回答。
+
+## 2026-12-26 A3 修复前的完整回答验证记录
 
 提交 `4b9a7f8` 已跑通两步。使用 Miles 40 层、每层 384 个路由专家，16 台 A3 共卡。每次发布均在 256 个 rank 上处理每 rank 964 个源张量。两个版本的稠密参数和路由专家都有实际权重变化。版本 1 用于第二次训练采样，版本 1 和 2 还分别在原题上重新生成回答。脚本完成回收，随后查询该任务的 AscendJob 和 Pod 均为空。
 
@@ -127,7 +135,7 @@ source scripts/ds41_hp_env.sh && timeout -k 8s 185s torchrun --standalone --npro
 
 两次在隔离推理进程里把 `vllm_ascend_csa_v2` 放在镜像包前面，原生解码与 CPU 复算在以上三个长度的余弦均为 0.999999。共进程时训练包优先，追加该推理包后仍有偏差。直接让推理包优先会破坏 HP 连续注意力。即使把纯滑窗前向的 `cmp_ratio` 调整为 0，训练前向仍报 tiling 失败。这些试验未改变正式训练的调用参数。
 
-实验补丁组合 `train-paged` 在 `ops-transformer` 的训练补丁上补充原生分页 CSA 的分核条件。仅匹配 Arch22、TND 查询、PA_BBND 缓存、512 维、压缩 TopK 512、隐式滑窗和压缩比例 1 或 2。在该分支关闭元数据算子的分行调度，保持进程 Level 3，继续使用 vLLM 原生 SparseFlashMLA。显式计算只存在于诊断探针。此补丁仍需 A3 编译和实测。
+补丁组合 `train-paged` 在 `ops-transformer` 的训练补丁上补充原生分页 CSA 的分核条件。仅匹配 Arch22、TND 查询、PA_BBND 缓存、512 维、压缩 TopK 512、隐式滑窗和压缩比例 1 或 2。在该分支关闭元数据算子的分行调度，保持进程 Level 3，继续使用 vLLM 原生 SparseFlashMLA。显式计算只存在于诊断探针。
 
 先在具备 CANN 9.2.1 编译工具和依赖的开发容器内执行以下命令。把 `OPS_TRANSFORMER` 设为包含提交 `0b08075141913daeaf1e856faf7480ed393c8949` 的本地 Git 仓库路径。脚本从该提交提取临时副本，只重建 AICPU 库，并将训练 OPP 复制到独立的 `$DS41_ARTIFACTS/train_smla_paged`（默认使用 `/home/rl/.validation`），拒绝覆盖已存在的目标。
 

@@ -171,7 +171,7 @@ Define tasks, tools, and rewards in Python. The [GSM8K agent](examples/gsm8k/age
 | [Agentic RL](docs/agentic_rl.md) | Multi-turn interactions and program agents |
 | [vLLM Rollout](docs/vllm_rollout.md) | Deployment, weight synchronization, and supported combinations |
 | [DeepSeek-V4.1-Flash on 16 A3 nodes (Chinese)](docs/ds41_16n_0diff.zh.md) | Pinned two-step GSM8K run, colocated HP and vLLM, weight publication and bitwise log probability checks |
-| [Miles with the native vLLM-Ascend decoder (Chinese)](docs/ds41_native.zh.md) | `bash scripts/ds41_rollout.sh` runs two colocated updates on 16 A3 nodes, generates up to 256 new tokens, prints samples and audits both weight publications. Short answers showed substantial log probability drift |
+| [Miles with the native vLLM-Ascend decoder (Chinese)](docs/ds41_native.zh.md) | After verifying the private operator package, run `DS41_PAGED_OPP=1 bash scripts/ds41_rollout.sh` for two colocated updates on 16 A3 nodes with up to 256 new tokens, printed samples and publication audits. The package passed synthetic checks on two dies. Real checkpoint quality remains unverified |
 | [Feature Navigation](docs/rl-navigation.md) | Configuration, implementation, and test entry points |
 
 ---
