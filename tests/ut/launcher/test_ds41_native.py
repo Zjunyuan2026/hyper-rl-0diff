@@ -48,7 +48,8 @@ class TestNative(unittest.TestCase):
     def test_graph_inputs_and_lifetime(self):
         npu = Mock()
         npu.stream.return_value = nullcontext()
-        graph = DecodeGraph(Mock(), verify=True)
+        pool = object()
+        graph = DecodeGraph(Mock(), pool, verify=True)
         with torch.device("meta"):
             layer = LocalExperts(None, num_experts=384, top_k=6, scoring_func="sqrtsoftplus",
                                  shared_experts=torch.nn.Identity(), gate=None, hash_indices_table=None,
@@ -67,7 +68,7 @@ class TestNative(unittest.TestCase):
             out, = graph.run(project, x, x * 4)
             torch.testing.assert_close(out, x * 5)
             self.assertEqual(graph.replays, 2)
-            handle.capture_begin.assert_called_once()
+            handle.capture_begin.assert_called_once_with(pool=pool)
             handle.capture_end.assert_called_once()
             with self.assertRaisesRegex(RuntimeError, "input changed"):
                 graph.run(project, x.double(), x)

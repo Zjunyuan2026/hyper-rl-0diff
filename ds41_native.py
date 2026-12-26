@@ -38,8 +38,9 @@ from ds41_vengine import Engine
 class DecodeGraph:
     """Single-token shared expert and gate, scoped to one layer and one weight version."""
 
-    def __init__(self, stream, verify=False):
+    def __init__(self, stream, pool, verify=False):
         self.stream = stream
+        self.pool = pool
         self.verify = verify
         self.graph = None
         self.inputs = self.outputs = None
@@ -57,7 +58,7 @@ class DecodeGraph:
                 expected = project(*self.inputs)
                 self.stream.synchronize()
                 # Reuse the capture stream without emptying the allocator cache at every layer.
-                self.graph.capture_begin()
+                self.graph.capture_begin(pool=self.pool)
                 try:
                     self.outputs = project(*self.inputs)
                 finally:
@@ -139,8 +140,11 @@ def _enable_graphs(model):
     if len(layers) != 40 or any(m.decode_graph is not None for m in layers):
         raise RuntimeError("Expected 40 native MoE layers without active graphs")
     stream = torch.npu.Stream()
+    # Layers capture and replay in decoder order, with no concurrent requests.
+    # One pool avoids a separate expandable address reservation for every layer.
+    pool = torch.npu.graph_pool_handle()
     for layer in layers:
-        layer.decode_graph = DecodeGraph(stream, verify=layer.group is None)
+        layer.decode_graph = DecodeGraph(stream, pool, verify=layer.group is None)
     return model._flash_version
 
 
