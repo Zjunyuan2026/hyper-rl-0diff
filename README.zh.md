@@ -171,6 +171,7 @@ MoE 当前仅支持共卡 GRPO；多模态和多机训练仍属于规划方向�
 | [Agentic RL](docs/agentic_rl.zh.md) | 多轮交互与程序型 Agent |
 | [vLLM Rollout](docs/vllm_rollout.zh.md) | 部署、权重同步与支持组合 |
 | [DeepSeek-V4.1-Flash 16 节点复跑指南](docs/ds41_16n_0diff.zh.md) | A3 共卡、HP → vLLM 发布、GSM8K 两步 GRPO 与逐 token 0diff 验收 |
+| [Miles 原生 vLLM-Ascend 两步 GRPO](docs/ds41_native.zh.md) | 16 台 A3 共卡、原生文本解码器、EP128 适配和发布审计。实测 LogP 偏差显著 |
 | [功能导航](docs/rl-navigation.zh.md) | 配置、实现和测试入口 |
 
 ---

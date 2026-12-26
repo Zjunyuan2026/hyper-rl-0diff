@@ -1,16 +1,16 @@
 # Miles 原生 vLLM-Ascend 两步 GRPO 验证
 
-这是实验入口。与 [0diff 基线](ds41_16n_0diff.zh.md) 共用同一份 Miles 权重、元数据、训练算子包和 16 机模板。原生模式允许有限的训练与推理 LogP 数值差异，按 FP32 位模式统计差异，并记录每步耗时。它保留真值判奖和权重发布校验。不要沿用历史任务的 PASS 作为当前任务的结果。
+**16 机两步 GRPO 闭环已通过，训推 LogP 存在显著偏差。** 实测提交为 `a89aa80247958897189256092454e312823e8b66`。使用 `train --native` 运行原生 vLLM-Ascend 文本解码器，使用 `--vllm` 则运行 [HP 前向的 0diff 基线](ds41_16n_0diff.zh.md)。两种入口共用 Miles 权重、元数据、训练算子包和 16 机模板。
 
 ## 2026-12-26 A3 验证记录
 
 | 范围 | 实测结果 |
 | --- | --- |
-| 修复前的 16 机 Miles 任务 | 256 个 rank 加载了 40 层。日志出现原生模型类和 924 个目标张量。首次预热在 `aclnnHcPre` 失败，未进入 GSM8K 采样，完成 0/2 步。该任务的 AscendJob 和 Pod 已清理。 |
-| 提前注册原生算子后的两 Die 探针 | 首次生成通过。重发时发现 `wo_a` 在初次装载后被重新打包。 |
-| 提交 `e2d0401` 的两 Die 探针 | 北京时间 02:47 两个进程都报告 `PASS native layout only`，包含标记检查、释放、重发和第二次生成。 |
+| 全量模型与发布 | 16 台、256 个 rank、两组 EP128。版本 0、1、2 均完成 HP → vLLM 发布。每个 rank 的 964 个源张量映射到 924 个初始目标张量，其中 40 层共享专家的 gate/up 分别合并。 |
+| 更新与复核 | 两步稠密参数和路由专家均有非零梯度对应的实际权重变化。审计复核了 64 道原题和 512 条回答的奖励。两次更新共 4,356 个有效动作，4,353 个动作的 FP32 LogP 有位差。 |
+| 验收边界 | 两次更新各只有 1 个组产生非零优势，答对 2/256 和 1/256。LogP 平均绝对差分别为 3.39217 和 3.350087。该结果验证短回答的训练和发布流程，不能证明训练收敛、模型质量或数值一致性。 |
 
-修复后的 16 机闭环仍待验证。旧版 `--vllm` 的 0diff 结果来自 HP 前向，不能用于验收 `--native`。正式重跑应使用包含上述修复的同一提交，在任务运行期间保持工作树不变。
+实测共采样 4 批，另有 2 批全零奖励被跳过，因此 512 条审计记录只覆盖实际用于更新的两批。原生模式要求 LogP 及重要性比率有限，报告位差和平均绝对差，未设置漂移上限。每次重新运行都要独立验收。运行期间保持工作树不变。
 
 ## 模型与分片
 
@@ -34,14 +34,15 @@ source scripts/ds41_hp_env.sh && timeout -k 10s 180s torchrun --standalone --npr
 
 ## 复跑与验证
 
-先按基线文档准备模板、元数据和模型，使用包含 `--native` 的代码版本。在管理机仓库根目录设置 `TEMPLATE`、`ZONE`、`MODEL`、`DATA` 和 `META`。下列时间限制只是资源保护上限。
+先按基线文档准备模板、元数据和模型。管理机使用已验证的代码或其兼容后续版本。下列 Bash 命令每行可单独复制，先在仓库根目录按实际情况替换元数据目录和调度区域。时间限制是资源保护上限。
 
 ```bash
-args=(--native --template "$TEMPLATE" --zone "$ZONE" --model "$MODEL" --data "$DATA" --meta "$META" --minutes 30)
-sudo -v && python -u ds41_16n.py train-check "${args[@]}"
+TEMPLATE=configs/hyper_rl_0diff.json; ZONE=production; MODEL=../models/DeepSeek/DeepSeek-V4.1-Flash-BF16-Miles; DATA=../dataset/gsm8k-6400-500; META=results/flash-meta-REPLACE_ME
+args=(--native --template "$TEMPLATE" --zone "$ZONE" --model "$MODEL" --data "$DATA" --meta "$META" --minutes 40)
+git merge-base --is-ancestor a89aa80 HEAD && test -s "$META/engram_released.json" && sudo -v && python -u ds41_16n.py train-check "${args[@]}"
 ```
 
-确认目标区域、输入挂载和命名空间正确。实际提交会占用 16 个节点，保持提交终端运行直至自动回收。
+预检通过后确认目标区域、输入挂载和命名空间正确。实际提交会占用 16 个节点，保持提交终端运行直至自动回收。每个 Die 的本地 TCPStore 由系统直接分配端口。监控会扫描所有节点的 torchrun 失败记录，发现端口绑定冲突或子进程失败时进入清理流程。不要手工终止其他任务的端口监听进程。
 
 ```bash
 sudo -v && python -u ds41_16n.py train "${args[@]}"
@@ -52,6 +53,7 @@ sudo -v && python -u ds41_16n.py train "${args[@]}"
 ```bash
 python -B scripts/ds41_audit.py "$D" --meta "$META"
 cat "$D/steps.json"
+NS=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["metadata"]["namespace"])' "$D/job.json") && sudo kubectl get ascendjob,pod -n "$NS" -l "ds41-probe=$(basename "$D")"
 ```
 
 检查原生模型类、初始版本 0、更新后版本 1 和 2、各 rank 的完成标记和 512 条回答。审计应显示 64 道不同原题、512 个复算奖励，以及两步各自的 LogP 差异。检查 `changed_dense`、`changed_expert`、`changed_first_action` 和 `mixed_groups` 均大于零。模型参数更新仅保留到进程退出，结果目录不含续训检查点。
