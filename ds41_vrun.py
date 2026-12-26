@@ -20,8 +20,13 @@ import sys
 import tempfile
 
 
-def configure_native_opp(*, isolate=False):
+def configure_native_opp(*, isolate=False, moe_graph=False):
     """Register paged kernels before CANN initialization, after HP's training operators."""
+    if moe_graph:
+        # The multi-node launcher requests queue 2, which rejects ACL graph capture.
+        os.environ["TASK_QUEUE_ENABLE"] = "1"
+        if os.environ.get("RANK", "0") == "0":
+            print("FLASH graph_queue", json.dumps(dict(TASK_QUEUE_ENABLE=1)), flush=True)
     vendor = "/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer"
     if isolate:
         # Only for the inference-only control process. HP needs the training ABI for backward.
@@ -151,8 +156,9 @@ if __name__ == "__main__":
     if len(sys.argv) == 1:
         probe(*initialize())
     else:
-        if json.loads(Path(sys.argv[1]).read_bytes()).get("native"):
-            configure_native_opp()
+        spec = json.loads(Path(sys.argv[1]).read_bytes())
+        if spec.get("native"):
+            configure_native_opp(moe_graph=spec.get("moe_graph", False))
         topology = initialize()
         from ds41_vtrain import run
         run(Path(sys.argv[1]), *topology)

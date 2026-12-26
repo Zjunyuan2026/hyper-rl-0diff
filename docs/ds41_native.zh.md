@@ -27,6 +27,7 @@ DS41_PAGED_OPP=1 DS41_OFFLOAD_LAYERS=12 bash scripts/ds41_rollout.sh
 ### 可选的单 token MoE 局部 ACL 图
 
 `DS41_MOE_GRAPH=1` 在原生 vLLM 解码器的 40 层中捕获共享专家和路由打分、TopK 及权重归一化。
+此模式在导入 torch_npu 前将当前进程的 `TASK_QUEUE_ENABLE` 设为 1，开发检查与多机训练使用相同设置。HP 训练和推理共享进程，计时对比也包含任务队列模式的影响。
 vLLM 外层保持 `enforce_eager=True`，多 token 预填充、注意力、主机 Engram 查询和动态 EP128 分派仍逐算子执行。
 图和输入输出缓冲区额外占用显存。每轮释放推理权重前先同步并销毁图，发布后首次单 token 解码重新捕获并与普通执行结果逐值核对。
 `FLASH moe_graph` 记录当前版本、各层最少回放次数和当前显存。正式运行前可用已有开发容器检查两次权重版本的图回放。该检查使用合成参数，不覆盖跨节点 EP 通信。

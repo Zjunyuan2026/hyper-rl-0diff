@@ -44,6 +44,15 @@ class _Lookup:
 class TestNative(unittest.TestCase):
     """Verify the lookup history and the weight lifetime separately from NPU generation."""
 
+    def test_graph_queue_before_npu_init(self):
+        with patch.dict(os.environ, TASK_QUEUE_ENABLE="2", RANK="0"), patch("builtins.print") as emit:
+            configure_native_opp()
+            self.assertEqual(os.environ["TASK_QUEUE_ENABLE"], "2")
+            emit.assert_not_called()
+            configure_native_opp(moe_graph=True)
+            self.assertEqual(os.environ["TASK_QUEUE_ENABLE"], "1")
+            emit.assert_called_once()
+
     @torch.no_grad()
     def test_graph_inputs_and_lifetime(self):
         npu = Mock()

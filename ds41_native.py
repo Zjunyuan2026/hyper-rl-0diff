@@ -26,7 +26,8 @@ if __name__ == "__main__":
     from ds41_vrun import configure_native_opp
     os.environ["ASCEND_RT_VISIBLE_DEVICES"] = os.environ["LOCAL_RANK"]
     compare_opp = "--compare-opp" in sys.argv[2:]
-    configure_native_opp(isolate=compare_opp and os.environ["LOCAL_RANK"] == "1")
+    configure_native_opp(isolate=compare_opp and os.environ["LOCAL_RANK"] == "1",
+                         moe_graph="--moe-graph" in sys.argv[2:])
 
 import torch
 from torch import nn
