@@ -23,7 +23,8 @@ from unittest.mock import patch
 
 import torch
 
-from ds41_native import LayerTrace, LocalExperts, Rows, _separate_pages, native_config, preserve_cache_pages
+from ds41_native import LayerTrace, LocalExperts, Rows, _causal_indices, _read_pages, _separate_pages
+from ds41_native import native_config, preserve_cache_pages
 from ds41_native import release_weights, transfer
 from ds41_vrun import configure_native_opp
 
@@ -39,6 +40,20 @@ class _Lookup:
 
 class TestNative(unittest.TestCase):
     """Verify the lookup history and the weight lifetime separately from NPU generation."""
+
+    def test_short_compressed_attention(self):
+        last = _causal_indices(1, 76, 2, 512, torch.device("cpu"))
+        full = _causal_indices(76, 76, 2, 512, torch.device("cpu"))
+        self.assertTrue(torch.equal(last[0], full[-1]))
+        self.assertEqual(last[0, :38].tolist(), list(range(38)))
+        self.assertTrue((last[0, 38:] == -1).all())
+        self.assertTrue((full[0] == -1).all())
+        self.assertEqual(full[1, 0], 0)
+        with self.assertRaises(ValueError):
+            _causal_indices(1, 513, 1, 512, torch.device("cpu"))
+        cache = torch.arange(48).view(3, 8, 1, 2)[:, :4]
+        rows = _read_pages(cache, torch.tensor([[2, 0]]), 6)
+        self.assertEqual(rows.flatten().tolist(), list(range(32, 40)) + [0, 1, 2, 3])
 
     def test_cache_probe_preserves_or_removes_stride(self):
         class Plane(torch.nn.Module):

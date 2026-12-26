@@ -454,7 +454,74 @@ def compare_pages(engine: NativeEngine, rank: int) -> None:
         _compare_positions(engine, mode)
 
 
-def probe(meta: Path, pages=False) -> None:
+def _causal_indices(tokens: int, length: int, ratio: int, topk: int, device: torch.device) -> torch.Tensor:
+    """Enumerate visible compressed keys for a single short request."""
+    if length // ratio > topk or not 0 < tokens <= length:
+        raise ValueError("Expected one short sequence with full top-k coverage")
+    columns = torch.arange(topk, device=device, dtype=torch.int32)
+    ends = torch.arange(length - tokens + 1, length + 1, device=device, dtype=torch.int32)
+    return torch.where(columns[None] < (ends[:, None] // ratio), columns[None], -1)
+
+
+def _read_pages(cache: torch.Tensor, table: torch.Tensor, length: int) -> torch.Tensor:
+    """Materialize the logical rows of a single request on CPU for diagnostics."""
+    count = (length + cache.shape[1] - 1) // cache.shape[1]
+    pages = table[0, :count].cpu().tolist()
+    if len(pages) != count or not all(0 <= page < cache.shape[0] for page in pages):
+        raise ValueError(f"Bad page table {pages} for {length} rows")
+    return torch.cat([cache[p].detach().cpu() for p in pages])[:length].reshape(length, -1).float()
+
+
+def _compare_attention(engine: NativeEngine, rank: int) -> None:
+    """Use the same native attention op with vendor selection and exhaustive short-context selection."""
+    from unittest.mock import patch
+    from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl
+
+    original = AscendDSAV41Impl._forward_attention
+    decode = {}
+    mode = "all-keys" if rank else "vendor"
+
+    def run(impl, attn, q, metadata, compressed_indices, *, source_cache=None):
+        ratio = impl.role.compress_ratio
+        if not ratio:
+            return original(impl, attn, q, metadata, compressed_indices, source_cache=source_cache)
+        length = int(metadata.swa.seq_lens[0])
+        ids = compressed_indices
+        if rank:
+            ids = _causal_indices(q.shape[0], length, ratio, impl.topology.index_topk, q.device)
+        out = original(impl, attn, q, metadata, ids, source_cache=source_cache)
+        if ".layers.2." not in impl.prefix or length > 128:
+            return out
+        raw = _read_pages(attn.dsa_attn.swa_cache_layer.kv_cache[0], metadata.swa.block_table, length)
+        cmp = _read_pages(attn.long_kv_cache.kv_cache[0], metadata.attention.block_table, length // ratio)
+        query = q[-1].reshape(-1, raw.shape[-1]).float().cpu()
+        native = out[-1].reshape_as(query).float().cpu()
+        keys = torch.cat((raw, cmp))
+        scores = query @ keys.T * attn.softmax_scale
+        scores = torch.cat((scores, attn.attn_sink.detach().float().cpu().reshape(-1, 1)), 1)
+        reference = scores.softmax(-1)[:, :-1] @ keys
+        vectors = dict(query=query, raw=raw, compressed=cmp, output=native, reference=reference)
+        selected = ids[-1].reshape(-1).cpu().tolist()
+        coverage = sorted(x for x in selected if x >= 0) == list(range(len(cmp)))
+
+        def cos(x, y):
+            return round(F.cosine_similarity(x.flatten(), y.flatten(), dim=0).item(), 6)
+
+        quality = cos(native, reference)
+        if len(q) == 1:
+            decode[length] = (vectors, coverage, quality)
+        elif length in decode:
+            first, covers, before = decode.pop(length)
+            report = {name: cos(value, first[name]) for name, value in vectors.items()}
+            report.update(coverage=[covers, coverage], op_vs_ref=[before, quality])
+            print("NATIVE ATTENTION", mode, length, json.dumps(report), flush=True)
+        return out
+
+    with patch.object(AscendDSAV41Impl, "_forward_attention", run):
+        _compare_positions(engine, mode)
+
+
+def probe(meta: Path, pages=False, attention=False) -> None:
     """Exercise native layout on a single Die. Synthetic values never enter the real job."""
     from ds41_vrun import initialize
     rank, device, *_ = initialize()
@@ -477,14 +544,17 @@ def probe(meta: Path, pages=False) -> None:
         torch.manual_seed(41)
         for p in actor.parameters():
             p.zero_()
-        if pages:
+        if pages or attention:
             for name, param in actor.named_parameters():
                 if "norm" in name and name.endswith(".weight"):
                     param.fill_(1)
                 elif "embed_tokens.weight" in name or (".self_attn." in name and param.ndim == 2):
                     param.normal_(0, 0.01)
             engine = NativeEngine(meta, None, None, actor, rank, capacity=384)
-            compare_pages(engine, rank)
+            if attention:
+                _compare_attention(engine, rank)
+            else:
+                compare_pages(engine, rank)
             engine.release()
             return
         # Distinguish a group-wise transpose from a reshape even with synthetic weights.
@@ -511,4 +581,4 @@ def probe(meta: Path, pages=False) -> None:
 
 if __name__ == "__main__":
     import sys
-    probe(Path(sys.argv[1]), pages="--compare-pages" in sys.argv[2:])
+    probe(Path(sys.argv[1]), pages="--compare-pages" in sys.argv[2:], attention="--compare-attention" in sys.argv[2:])
