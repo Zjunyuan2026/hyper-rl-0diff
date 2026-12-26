@@ -17,8 +17,8 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 case "${1:-train}" in
-    train|train-check|check-attention) action=${1:-train} ;;
-    *) echo 'Usage: bash scripts/ds41_rollout.sh [train|train-check|check-attention]' >&2; exit 2 ;;
+    train|train-check|check-attention|check-native) action=${1:-train} ;;
+    *) echo 'Usage: bash scripts/ds41_rollout.sh [train|train-check|check-attention|check-native]' >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then echo 'Unexpected extra arguments' >&2; exit 2; fi
 template=${TEMPLATE:-configs/hyper_rl_0diff.json}
@@ -38,13 +38,18 @@ mkdir -p logs
 log=$(mktemp "logs/ds41-rollout-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 echo "Live log: $PWD/$log"
 sudo -v
-if [[ "$action" == check-attention ]]; then
+if [[ "$action" == check-attention || "$action" == check-native ]]; then
+    probe=--check-branches
+    if [[ "$action" == check-native ]]; then probe=--check-native; fi
     relative=$(python -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve().relative_to(pathlib.Path.cwd()))' "$meta")
     pod=${AUDIT_POD:-zhangjunyuan-hyper-rl-0diff-master-0}
     sudo kubectl exec -n "$namespace" "$pod" -- env DS41_PAGED_OPP="${DS41_PAGED_OPP:-0}" bash -c \
-        'cd /repo && source scripts/ds41_hp_env.sh && exec timeout -k 8s 110s torchrun --standalone --nproc-per-node=2 ds41_native.py "$1" --check-branches' \
-        check "/repo/$relative" 2>&1 | tee -a "$log"
+        'cd /repo && source scripts/ds41_hp_env.sh && exec timeout -k 8s 210s torchrun --standalone --nproc-per-node=2 ds41_native.py "$1" "$2"' \
+        check "/repo/$relative" "$probe" 2>&1 | tee -a "$log"
     for rank in 0 1; do
+        if [[ "$action" == check-native ]]; then
+            grep -qx "PASS native decode rank=$rank" "$log" || exit 1
+        fi
         for ratio in 1 2; do
             grep -qE "^PASS native KV visibility rank=$rank heads=[0-9]+ ratio=$ratio$" "$log" || exit 1
         done

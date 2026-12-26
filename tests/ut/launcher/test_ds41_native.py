@@ -26,7 +26,7 @@ import torch
 
 from ds41_native import LayerTrace, LocalExperts, Rows, _causal_indices, _read_pages, _separate_pages
 from ds41_native import _check_continuous, _device_rows, _single_query, check_attention_branches
-from ds41_native import native_config, preserve_cache_pages
+from ds41_native import _validate_decode, native_config, preserve_cache_pages
 from ds41_native import release_weights, transfer
 from ds41_vrun import configure_native_opp
 
@@ -42,6 +42,20 @@ class _Lookup:
 
 class TestNative(unittest.TestCase):
     """Verify the lookup history and the weight lifetime separately from NPU generation."""
+
+    def test_native_decode_gate(self):
+        reports = {n: dict(coverage=[True, True], op_vs_ref=[0.999999, 1.]) for n in (76, 77, 130)}
+        layers = {n: {i: [1., 0.997] for i in range(40)} for n in reports}
+        _validate_decode(reports, layers)
+        for bad in (dict(op_vs_ref=[0.445022, 1.]), dict(op_vs_ref=[1., float("nan")]),
+                    dict(coverage=[False, True]), dict(op_vs_ref=[])):
+            with self.assertRaisesRegex(RuntimeError, "length=130"):
+                _validate_decode({**reports, 130: dict(reports[130], **bad)}, layers)
+        with self.assertRaisesRegex(RuntimeError, "length=77"):
+            _validate_decode({76: reports[76]}, layers)
+        layers[76][39] = [1., 0.69]
+        with self.assertRaisesRegex(RuntimeError, "layer=39"):
+            _validate_decode(reports, layers)
 
     def test_short_compressed_attention(self):
         last = _causal_indices(1, 76, 2, 512, torch.device("cpu"))

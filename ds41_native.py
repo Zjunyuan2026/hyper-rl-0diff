@@ -406,10 +406,15 @@ def _separate_pages(model: nn.Module, *, compact: bool, all_layers: bool) -> int
     return count
 
 
-def _compare_positions(engine: NativeEngine, mode: str) -> None:
+_PREFIXES = (75, 76, 129)
+_TRACE_LAYERS = (0, 1, 2, 3, 8, 14, 20, 21, 39)
+
+
+def _compare_positions(engine: NativeEngine, mode: str) -> dict:
     """Compare one native incremental token with the identical token in a fresh prefill."""
     trace = engine.trace
-    for n in (75, 76, 129):
+    pairs = {}
+    for n in _PREFIXES:
         prompt = [0] + list(range(100, 99 + n))
         trace.start(n)
         ids, _ = engine.generate(prompt, 2, 41)
@@ -417,12 +422,14 @@ def _compare_positions(engine: NativeEngine, mode: str) -> None:
         trace.start(n + 1)
         engine.generate(prompt + ids[:1], 1, 41)
         out = {}
-        for i in (0, 1, 2, 3, 8, 14, 20, 21, 39):
+        for i in _TRACE_LAYERS:
             key = (i, "self_attn")
             prefill = trace.values[True, key, 0]
             out[i] = [round(F.cosine_similarity(x.float().cpu(), y.float().cpu(), dim=0).item(), 6)
                       for x, y in zip(decode[key], prefill)]
         print("NATIVE PAGE COMPARE", mode, n, json.dumps(out), flush=True)
+        pairs[n + 1] = out
+    return pairs
 
 
 def compare_pages(engine: NativeEngine, rank: int) -> None:
@@ -500,14 +507,32 @@ def _single_query(q, raw, compressed, sink, scale):
     return (weights[:, :-1].contiguous() @ keys).to(q.dtype).unsqueeze(0)
 
 
-def _compare_attention(engine: NativeEngine, rank: int, compare_opp: bool) -> None:
+def _validate_decode(reports: dict, pairs: dict) -> None:
+    """Reject incomplete traces, missing compressed keys and divergent native decode."""
+    for prefix in _PREFIXES:
+        length = prefix + 1
+        report = reports.get(length, {})
+        scores = report.get("op_vs_ref", [])
+        if (report.get("coverage") != [True, True] or len(scores) != 2
+                or not all(0.999 <= score <= 1.0001 for score in scores)):
+            raise RuntimeError(f"Native CSA comparison failed at length={length}: {report}")
+        for layer in _TRACE_LAYERS:
+            pair = pairs.get(length, {}).get(layer, [])
+            if len(pair) != 2 or not all(0.99 <= score <= 1.0001 for score in pair):
+                raise RuntimeError(f"Decode/prefill mismatch at length={length} layer={layer}: {pair}")
+
+
+def _compare_attention(engine: NativeEngine, rank: int, compare_opp: bool, *, validate=False) -> None:
     """Use the same native attention op with vendor selection and exhaustive short-context selection."""
     from unittest.mock import patch
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl
 
     original = AscendDSAV41Impl._forward_attention
     decode = {}
+    reports = {}
     mode = ("isolated" if rank else "combined") if compare_opp else ("all-keys" if rank else "vendor")
+    if validate:
+        mode = f"native-{rank}"
 
     def run(impl, attn, q, metadata, compressed_indices, *, source_cache=None):
         ratio = impl.role.compress_ratio
@@ -543,11 +568,16 @@ def _compare_attention(engine: NativeEngine, rank: int, compare_opp: bool) -> No
             first, covers, before = decode.pop(length)
             report = {name: cos(value, first[name]) for name, value in vectors.items()}
             report.update(coverage=[covers, coverage], op_vs_ref=[before, quality])
+            reports[length] = report
             print("NATIVE ATTENTION", mode, length, json.dumps(report), flush=True)
         return out
 
     with patch.object(AscendDSAV41Impl, "_forward_attention", run):
-        _compare_positions(engine, mode)
+        pairs = _compare_positions(engine, mode)
+    if validate:
+        _validate_decode(reports, pairs)
+        print(f"PASS native decode rank={rank}", flush=True)
+        return
 
     def explicit(impl, attn, q, metadata, compressed_indices, *, source_cache=None):
         ratio = impl.role.compress_ratio
@@ -610,12 +640,14 @@ def check_attention_branches(meta: Path, device: torch.device, rank: int) -> Non
         print(f"PASS native KV visibility rank={rank} heads={heads} ratio={ratio}", flush=True)
 
 
-def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=False) -> None:
+def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=False, validate=False) -> None:
     """Exercise native layout on a single Die. Synthetic values never enter the real job."""
     from ds41_vrun import initialize
     import os
     rank, device, *_ = initialize(inference_probe=compare_opp and os.environ["LOCAL_RANK"] == "1")
-    if branches:
+    if validate and (pages or attention or compare_opp):
+        raise ValueError("Native verification requires the unmodified combined environment")
+    if branches or validate:
         check_attention_branches(meta, device, rank)
         if not compare_opp:
             from hyper_parallel.components.ops.impl.dsa._sparse_flash_mla import sparse_flash_mla
@@ -623,7 +655,8 @@ def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=
             for ratio in (0, 1, 2):
                 _check_continuous(sparse_flash_mla, device, heads, ratio)
                 print(f"PASS HP attention gradient rank={rank} heads={heads} ratio={ratio}", flush=True)
-        return
+        if not validate:
+            return
     from ds41_model import skeleton
     from ds41_experts import shard_experts
 
@@ -643,15 +676,15 @@ def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=
         torch.manual_seed(41)
         for p in actor.parameters():
             p.zero_()
-        if pages or attention or compare_opp:
+        if pages or attention or compare_opp or validate:
             for name, param in actor.named_parameters():
                 if "norm" in name and name.endswith(".weight"):
                     param.fill_(1)
                 elif "embed_tokens.weight" in name or (".self_attn." in name and param.ndim == 2):
                     param.normal_(0, 0.01)
             engine = NativeEngine(meta, None, None, actor, rank, capacity=384)
-            if attention or compare_opp:
-                _compare_attention(engine, rank, compare_opp)
+            if attention or compare_opp or validate:
+                _compare_attention(engine, rank, compare_opp, validate=validate)
             else:
                 compare_pages(engine, rank)
             engine.release()
@@ -681,4 +714,4 @@ def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=
 if __name__ == "__main__":
     probe(Path(sys.argv[1]), pages="--compare-pages" in sys.argv[2:],
           attention="--compare-attention" in sys.argv[2:], compare_opp=compare_opp,
-          branches="--check-branches" in sys.argv[2:])
+          branches="--check-branches" in sys.argv[2:], validate="--check-native" in sys.argv[2:])

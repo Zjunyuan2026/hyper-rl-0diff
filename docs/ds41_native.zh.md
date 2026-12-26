@@ -143,7 +143,15 @@ cd /repo && bash scripts/ds41_build_paged.sh "$OPS_TRANSFORMER"
 DS41_PAGED_OPP=1 bash scripts/ds41_rollout.sh check-attention
 ```
 
-在同一开发容器的干净 shell 中，设置好 `META` 后复核混合环境的 `combined` 结果。隔离进程移除训练包，仅作对照。必须看原生调用的 `op_vs_ref` 和跨页后的层输出。
+也可以在管理机直接执行以下完整检查。此命令包含上述算子检查，随后在两颗开发 Die 上分别以合成权重启动 40 层原生模型。两个进程都加载训练算子包和 vLLM，保留原生索引、分页缓存与融合注意力，CPU 参考值只用于比对。
+
+```bash
+DS41_PAGED_OPP=1 bash scripts/ds41_rollout.sh check-native
+```
+
+检查长度 76、77、130 时第 2 层的压缩键覆盖和解码、预填充各自对 CPU 参考值的余弦相似度（至少 0.999），同时要求第 0、1、2、3、8、14、20、21、39 层注意力输入及输出在同一 token 的两条路径间均达到 0.99。阈值用于发现短序列解码异常。通过不能证明训练与推理逐位一致，也不能代表真实模型正确率。该检查不会提交训练作业。
+
+如需隔离训练包进行故障对照，在开发容器的干净 shell 中设置好 `META` 后执行以下命令。
 
 ```bash
 cd /repo && export DS41_PAGED_OPP=1 && source scripts/ds41_hp_env.sh && timeout -k 8s 195s torchrun --standalone --nproc-per-node=2 ds41_native.py "$META" --compare-opp
