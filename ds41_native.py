@@ -352,7 +352,7 @@ class NativeEngine(Engine):
         for name in ("tokenizer.json", "tokenizer_config.json"):
             (folder / name).symlink_to((meta / name).resolve())
         save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
-        self.trace = LayerTrace() if capacity > 256 and rank == 0 else None
+        self.trace = LayerTrace() if capacity > 256 and (rank == 0 or stage is None) else None
         cls = install(meta, stage, group, actor, progress=self.trace is not None, full=capacity > 256,
                       trace=self.trace)
         self.llm = LLM(model=str(folder), tokenizer=str(folder), skip_tokenizer_init=False,
@@ -382,7 +382,47 @@ class NativeEngine(Engine):
         return 964
 
 
-def probe(meta: Path) -> None:
+def compare_pages(engine):
+    """Compare one native incremental token with the identical token in a fresh prefill."""
+    trace = engine.trace
+    for n in (75, 76, 129):
+        prompt = [0] + list(range(100, 99 + n))
+        trace.start(n)
+        ids, _ = engine.generate(prompt, 2, 41)
+        decode = {key: values for (_, key, pos), values in trace.values.items() if pos == 1}
+        trace.start(n + 1)
+        engine.generate(prompt + ids[:1], 1, 41)
+        out = {}
+        for i in (0, 1, 2, 3, 8, 14, 20, 21, 39):
+            key = (i, "self_attn")
+            prefill = trace.values[True, key, 0]
+            out[i] = [round(F.cosine_similarity(x.float().cpu(), y.float().cpu(), dim=0).item(), 6)
+                      for x, y in zip(decode[key], prefill)]
+        print("NATIVE PAGE COMPARE", n, json.dumps(out), flush=True)
+
+    def geometry(model):
+        views = {}
+        for name, module in model.named_modules():
+            if not name.endswith((".swa_cache_layer", ".long_kv_cache", ".state_cache")):
+                continue
+            cache = getattr(module, "kv_cache", None)
+            if isinstance(cache, (tuple, list)) and cache and isinstance(cache[0], torch.Tensor):
+                x = cache[0]
+                views[name] = (x.data_ptr(), tuple(x.shape), tuple(x.stride()))
+        return views
+
+    views, = engine.llm.apply_model(geometry)
+    first = {}
+    for name, (addr, shape, stride) in views.items():
+        if addr in first:
+            print("NATIVE ALIAS", first[addr], name, flush=True)
+        first[addr] = name
+        if ".layers.2." in name:
+            print("NATIVE VIEW", name, shape, stride, flush=True)
+    print("NATIVE VIEWS", len(views), len(first), flush=True)
+
+
+def probe(meta: Path, pages=False) -> None:
     """Exercise native layout on a single Die. Synthetic values never enter the real job."""
     from ds41_vrun import initialize
     rank, device, *_ = initialize()
@@ -402,8 +442,19 @@ def probe(meta: Path) -> None:
         shard_experts(actor, TestGroup())
     actor.to_empty(device=device)
     with torch.no_grad():
+        torch.manual_seed(41)
         for p in actor.parameters():
             p.zero_()
+        if pages:
+            for name, param in actor.named_parameters():
+                if "norm" in name and name.endswith(".weight"):
+                    param.fill_(1)
+                elif "embed_tokens.weight" in name or (".self_attn." in name and param.ndim == 2):
+                    param.normal_(0, 0.01)
+            engine = NativeEngine(meta, None, None, actor, rank, capacity=384)
+            compare_pages(engine)
+            engine.release()
+            return
         # Distinguish a group-wise transpose from a reshape even with synthetic weights.
         projection = actor.model.layers[0].self_attn.o_a_proj.weight
         projection[1025, 7] = 1
@@ -428,4 +479,4 @@ def probe(meta: Path) -> None:
 
 if __name__ == "__main__":
     import sys
-    probe(Path(sys.argv[1]))
+    probe(Path(sys.argv[1]), pages="--compare-pages" in sys.argv[2:])

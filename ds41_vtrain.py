@@ -89,7 +89,13 @@ def run(path, rank, device, expected, world, ep, pair):
     actor = load(*model_args)
     opt = ShardedAdam(actor, pair, world_group=world)
     trials = 8 if full else 4
-    tok, entries = dataset(meta, count=trials * 32) if full else short_data(meta)
+    if full:
+        if spec.get("prompt_format") != "miles_chat":
+            raise RuntimeError("Expected a Miles chat run manifest")
+        tok, entries = dataset(meta, count=trials * 32, chat=True)
+        status("prompt", mode="miles_chat", suffix=entries[0][1][-2:])
+    else:
+        tok, entries = short_data(meta)
     dist.barrier(group=world)
     actor_bytes = torch.npu.memory_allocated()
     status("starting_vllm", allocated_gib=actor_bytes / 2**30)
@@ -191,7 +197,8 @@ def run(path, rank, device, expected, world, ep, pair):
                       sampled=saved.tolist(), rescored=scores.detach().tolist(), reward=reward,
                       advantage=advantage, engine=backend, seed=seed)
         if full:
-            record.update(full_rollout=True, response=tok.decode(ids, skip_special_tokens=True))
+            record.update(full_rollout=True, prompt_format=spec["prompt_format"],
+                          response=tok.decode(ids, skip_special_tokens=True))
         (output / f"step-{version + 1}-rank-{rank}.json").write_text(json.dumps(record))
         del loss, logits, ratio, scores
         gc.collect()

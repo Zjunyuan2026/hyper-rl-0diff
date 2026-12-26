@@ -328,7 +328,7 @@ def main():
     if args.native:
         config.update(native=True, vllm=True)
         if args.full_rollout:
-            config.update(full_rollout=True)
+            config.update(full_rollout=True, prompt_format="miles_chat")
         mode = "256-token rollouts" if args.full_rollout else "short-answer rollouts"
         print(f"Native Ascend V4.1 TP1 with EP128 adapter, two updates, {mode}", flush=True)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)

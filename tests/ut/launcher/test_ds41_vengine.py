@@ -26,6 +26,20 @@ from ds41_vrun import _init_local_group
 
 
 class TestRollout(unittest.TestCase):
+    def test_miles_single_turn(self):
+        with patch.dict(sys.modules, ds41_hp_probe=Mock()):
+            from ds41_train import miles_chat_ids
+
+        tokenizer = Mock()
+        reference = [0, 128803, 3085, 344, 223, 20, 940, 223, 21, 33, 128804, 128822]
+        tokenizer.encode.return_value.ids = reference
+        self.assertEqual(miles_chat_ids(tokenizer, "What is 2 + 3?"), reference)
+        tokenizer.encode.assert_called_once_with(
+            "<｜begin▁of▁sentence｜><｜User｜>What is 2 + 3?<｜Assistant｜></think>", add_special_tokens=False)
+        tokenizer.encode.return_value.ids = reference[:-1]
+        with self.assertRaisesRegex(ValueError, "control tokens"):
+            miles_chat_ids(tokenizer, "What is 2 + 3?")
+
     def test_fixed_ep_calls_and_effective_length(self):
         """EOS shortens the scored answer without changing peer call counts."""
         with patch.dict(sys.modules, ds41_hp_probe=Mock()):

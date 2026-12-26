@@ -36,6 +36,8 @@ def verify_response(record, table, tokenizer):
     if record.get("engine") in ("vllm", "native") and not record.get("full_rollout"):
         prompt = question + '\nReturn only the final numeric answer formatted as "#### NUMBER".'
     expected = [0] + tokenizer.encode("<｜User｜>" + prompt + "<｜Assistant｜>", add_special_tokens=False).ids
+    if record.get("prompt_format") == "miles_chat":
+        expected.append(128822)
     prefix = record["prompt_length"]
     check(record["tokens"][:prefix] == expected, f"GSM8K prompt mismatch at row {row}")
     answer = tokenizer.decode(record["tokens"][prefix:], skip_special_tokens=True)
@@ -64,7 +66,7 @@ def verify_post(record, post, step, limit, tokenizer=None):
     return len(ids)
 
 
-def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False):
+def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False, prompt_format=None):
     """Recompute exact FP32 equality from the two independent serialized log probabilities."""
     check(report["version"] == step, "Version order")
     native = report.get("engine") == "native"
@@ -89,6 +91,11 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
             check(record["version"] == step - 1, label + " stale version")
             check(record.get("engine") == report.get("engine"), label + " wrong engine")
             check(record.get("full_rollout", False) == full, label + " wrong rollout mode")
+            check(record.get("prompt_format") == prompt_format, label + " wrong prompt format")
+            if prompt_format is not None:
+                prefix = record["tokens"][:record["prompt_length"]]
+                check(full and prompt_format == "miles_chat" and prefix[:2] == [0, 128803] and
+                      prefix[-2:] == [128804, 128822], label + " invalid Miles chat prompt")
             if full:
                 post = json.loads((folder / f"post-{step}-rank-{rank}.json").read_bytes())
                 post_tokens += verify_post(record, post, step, limit, inputs[1] if inputs else None)
@@ -179,7 +186,8 @@ def audit(folder, meta=None):
                            native=spec.get("native", False))
     else:
         check(all(r.get("engine") is None for r in reports), "Unexpected engine in shared HP run")
-    first, second = [audit_step(folder, report, step, inputs=inputs, full=spec.get("full_rollout", False))
+    first, second = [audit_step(folder, report, step, inputs=inputs, full=spec.get("full_rollout", False),
+                                prompt_format=spec.get("prompt_format"))
                      for step, report in enumerate(reports, 1)]
     check(first.isdisjoint(second), "Prompts repeated across updates")
     if inputs is not None:

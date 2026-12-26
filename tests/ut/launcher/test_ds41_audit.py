@@ -100,6 +100,12 @@ class TestAudit(unittest.TestCase):
         for tokens in ([0, 7, 10, 30, 1], [0, 8, 10, 31, 1]):
             with self.assertRaises(ValueError):
                 verify_response(dict(record, tokens=tokens), table, tokenizer)
+        tokenizer.encode = lambda text, **kw: SimpleNamespace(ids=[128803, 8, 128804])
+        chat = dict(record, prompt_format="miles_chat", full_rollout=True, response="#### 1,250",
+                    tokens=[0, 128803, 8, 128804, 128822, 30, 1], prompt_length=5)
+        verify_response(chat, table, tokenizer)
+        with self.assertRaisesRegex(ValueError, "prompt mismatch"):
+            verify_response(dict(chat, tokens=[0, 128803, 8, 128804, 30, 1], prompt_length=4), table, tokenizer)
 
     def test_records(self):
         report = dict(version=1, norm=1, changed_dense=1, changed_expert=1, changed_first_action=1,

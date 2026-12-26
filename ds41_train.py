@@ -38,7 +38,16 @@ def collect(value):
     return result.cpu().view(dist.get_world_size(), -1)
 
 
-def dataset(root, *, count=128):
+def miles_chat_ids(tokenizer, prompt):
+    """Single user turn with add_generation_prompt=True and enable_thinking=False."""
+    rendered = "<｜begin▁of▁sentence｜><｜User｜>" + prompt + "<｜Assistant｜></think>"
+    ids = tokenizer.encode(rendered, add_special_tokens=False).ids
+    if ids[:2] != [0, 128803] or ids[-2:] != [128804, 128822]:
+        raise ValueError("Unexpected Miles chat control tokens")
+    return ids
+
+
+def dataset(root, *, count=128, chat=False):
     import pyarrow.parquet as pq
     from tokenizers import Tokenizer
     from hyper_rl.algorithm.reward import extract_answer
@@ -54,7 +63,10 @@ def dataset(root, *, count=128):
         if truth is None:
             continue
         prompt = problem + '\nSolve step by step. End with "#### NUMBER" on its own line.'
-        ids = [0] + tokenizer.encode("<｜User｜>" + prompt + "<｜Assistant｜>", add_special_tokens=False).ids
+        if chat:
+            ids = miles_chat_ids(tokenizer, prompt)
+        else:
+            ids = [0] + tokenizer.encode("<｜User｜>" + prompt + "<｜Assistant｜>", add_special_tokens=False).ids
         if 1 < len(ids) <= WIDTH - LIMIT:
             entries.append((row, ids, truth))
         if len(entries) == count:
