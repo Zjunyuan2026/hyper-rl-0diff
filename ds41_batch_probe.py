@@ -14,6 +14,7 @@
 # ============================================================================
 """Development-only checks for four native requests and one accumulated HP policy update."""
 
+from contextlib import contextmanager
 import gc
 import os
 from pathlib import Path
@@ -182,7 +183,7 @@ def _check_shards(optimizer, totals, report, world, device):
 def _hp(rank, device, backends, world, singleton, *, difficulty=False):
     from ds41_hp_probe import fixture
 
-    model = fixture(device, backends, world, compact=True).train()
+    model = fixture(device, backends, world, compact=True, grpo=True).train()
     optimizer = ShardedAdam(model, singleton, world_group=world, lr=1e-4)
     totals = {p: torch.zeros_like(p, dtype=torch.float32) for p in model.parameters() if p.requires_grad}
     lengths = [5, 7, 13, 19]
@@ -232,7 +233,23 @@ def _difficulty(model, optimizer, rank):
     weights = [p.detach().cpu().clone() for p in model.parameters()]
     state = {i: [x.clone() for x in values] for i, values in optimizer.state.items()}
     options = dict(widths=[384, 384, 384, 512], total=sum(lengths)*2, synchronize=torch.npu.synchronize)
-    blank = train_four(model, optimizer, samples, prompts, mixed=0, **options)
+
+    @contextmanager
+    def check_zero(width):
+        yield
+        # Check before each reduction so cancellations cannot hide an auxiliary loss.
+        grads = [(name, p.grad) for name, p in model.named_parameters() if p.grad is not None]
+        peaks = torch.stack([g.detach().abs().amax().float() for _, g in grads]).cpu().tolist()
+        bad = [(name, peak) for (name, _), peak in zip(grads, peaks, strict=True) if peak != 0]
+        if bad:
+            print(f"BATCH unexpected gradients rank={rank} width={width} count={len(bad)} first={bad[:3]}",
+                  flush=True)
+        flag = torch.tensor([int(bool(bad))], device=optimizer.device, dtype=torch.int32)
+        dist.all_reduce(flag, group=optimizer.world)
+        if flag.item():
+            raise RuntimeError("Zero advantages produced nonzero or nonfinite HP gradients")
+
+    blank = train_four(model, optimizer, samples, prompts, mixed=0, context=check_zero, **options)
     if blank["updated"] or blank["version"] != 1 or any(not torch.equal(p.detach().cpu(), x)
                                                         for p, x in zip(model.parameters(), weights, strict=True)):
         raise RuntimeError("Zero-advantage batch changed weights")

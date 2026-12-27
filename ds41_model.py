@@ -25,6 +25,11 @@ from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import build_
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import model_factory
 
 
+# Keep the development GRPO actor and the checkpoint actor on the same objective.
+GRPO_SETTINGS = dict(v41_indexer_loss_coeff=0.0, moe_aux_loss_coeff=0.0,
+                     moe_router_bias_update_rate=0.0, attention_dropout=0.0)
+
+
 def skeleton(root: Path, assets: Path) -> torch.nn.Module:
     """Create all forty layers on meta, preserving vocabulary, hidden sizes and routing."""
     config = json.loads((root / "config.json").read_bytes())
@@ -43,8 +48,7 @@ def skeleton(root: Path, assets: Path) -> torch.nn.Module:
     # Keep dense candidate coverage for short requests, bounded below index_topk by the runner.
     config.update(v41_candidate_source_layer_id=-1, v41_candidate_topk_blocks=0,
                   partial_rotary_factor=config["qk_rope_head_dim"] / config["head_dim"],
-                  rope_parameters=config.pop("rope_scaling"), v41_indexer_loss_coeff=0.0,
-                  moe_aux_loss_coeff=0.0, moe_router_bias_update_rate=0.0, attention_dropout=0.0)
+                  rope_parameters=config.pop("rope_scaling"), **GRPO_SETTINGS)
     for key in ("model_type", "transformers_version", "qk_rope_head_dim"):
         config.pop(key, None)
     hp = build_config(config, str(assets))

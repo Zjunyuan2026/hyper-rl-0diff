@@ -43,7 +43,8 @@ def start():
     return device, expected
 
 
-def fixture(device: torch.device, backends: dict, group, *, compact: bool = False) -> torch.nn.Module:
+def fixture(device: torch.device, backends: dict, group, *, compact: bool = False,
+            grpo: bool = False) -> torch.nn.Module:
     """Materialize a four-layer HP fixture with experts partitioned over the supplied group."""
     from tests.support.deepseek_v41 import fused_recipe
     from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import build_config
@@ -55,7 +56,16 @@ def fixture(device: torch.device, backends: dict, group, *, compact: bool = Fals
         recipe = fused_recipe(Path(directory), capacity=384)
         recipe["config"].update(v41_compress_ratios=[0, 0, 2, 1], v41_kv_source_layer_ids=[2, 3],
                                 v41_index_source_layer_ids=[2, 3])
+        if grpo:
+            from ds41_model import GRPO_SETTINGS
+            recipe["config"].update(GRPO_SETTINGS)
         cfg = build_config(recipe["config"], recipe["engram_assets_path"])
+        if grpo:
+            settings = {key: getattr(cfg, key) for key in
+                        ("v41_indexer_loss_coeff", "router_aux_loss_coef", "router_bias_update_rate")}
+            print("BATCH HP objective", settings, flush=True)
+            if any(value != 0 for value in settings.values()):
+                raise RuntimeError(f"Unexpected HP auxiliary training settings {settings}")
         model = model_factory(dict(use_mega_gate=True, use_mega_mhc=True, use_mega_moe=False))(cfg).bfloat16()
     rank, size = group.rank(), group.size()
     original = []
