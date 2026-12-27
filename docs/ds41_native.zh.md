@@ -9,8 +9,11 @@
 ```bash
 export PROJECT_ROOT="$PWD" DS41_PAGED_OPP=1 TASK_QUEUE_ENABLE=1
 source scripts/ds41_hp_env.sh
+python -B ds41_batch_plan.py /repo/results/flash-meta-KyPa0O
 timeout -k 5s 300s torchrun --standalone --nproc-per-node=2 ds41_batch_probe.py /repo/results/flash-meta-KyPa0O
 ```
+
+第一条 Python 命令仅用 CPU 检查 6,400 行数据、答案格式和 51,200 个采样种子。50 步各含 4 个微批，每个微批分配 32 题，每题由连续 8 个 rank 回答。提示超过 128 token 的题目集中到少数微批，保留 256 个生成位置。此检查不启动训练。
 
 HP 小模型用 EP2 跑四次反向。按八条合成回答的有效 token 总数归一化，每次把梯度归约至 CPU 分片，最后只裁剪和更新一次。独立参考路径先在设备上累加 FP32 梯度，再归约并核对全局范数及各分片的一阶、二阶矩。
 

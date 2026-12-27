@@ -25,12 +25,42 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+from ds41_batch_plan import advantages, assignments, schedule
 from ds41_batch_probe import BatchRows, _actions
 from ds41_native import Rows
 from ds41_update import ShardedAdam
 
 
 class TestBatch(unittest.TestCase):
+    def test_all_rows_eight_times_and_no_mixed_groups(self):
+        lengths = [233] * 160 + [128] * 6240
+        steps = schedule(lengths)
+        self.assertEqual(len(steps), 50)
+        self.assertEqual(sum(any(lengths[i] > 128 for i in lane) for step in steps for lane in step), 5)
+        all_rows, seeds = [], set()
+        for version, step in enumerate(steps):
+            for rank in range(256):
+                for row, seed in assignments(step, version, rank):
+                    all_rows.append(row)
+                    seeds.add(seed)
+        self.assertEqual(sorted(all_rows), sorted(list(range(6400)) * 8))
+        self.assertEqual(len(seeds), 51200)
+        records = torch.tensor([[[row, int(rank % 8 < lane), rank + 1]
+                                 for lane, (row, _) in enumerate(assignments(steps[0], 0, rank))]
+                                for rank in range(256)])
+        actual, count = advantages(records)
+        self.assertEqual(count, 4 * sum(range(1, 257)))
+        self.assertTrue(torch.equal(actual[:, 0], torch.zeros(256)))
+        for lane in range(4):
+            rewards = records[:8, lane, 1].float()
+            expected = (rewards - rewards.mean()) / (rewards.std() + 1e-6)
+            torch.testing.assert_close(actual[:, lane], expected.repeat(32))
+        records[1, 0, 0] = records[1, 1, 0]
+        with self.assertRaisesRegex(ValueError, "grouping"):
+            advantages(records)
+        with self.assertRaises(ValueError):
+            schedule(lengths[:-1] + [257])
+
     def test_reordered_requests_and_logprobs(self):
         assets = dict(token_map=list(range(50)), pad_token_id=2, primes=[[[13] * 8] * 3],
                       multipliers=[[1, 3, 5, 7]], layer_ids=[1])
