@@ -22,7 +22,7 @@ import unittest
 import torch
 
 from ds41_strict import PrefixExperts, _FrozenLookup
-from scripts.ds41_audit import audit_step
+from scripts.ds41_audit import audit_publications, audit_step
 
 
 class TestStrictRollout(unittest.TestCase):
@@ -70,6 +70,26 @@ class TestStrictRollout(unittest.TestCase):
             self.assertTrue(torch.equal(out[..., 0], ids))
             out.zero_()
         self.assertEqual(counts, [3, 1, 3])
+
+    def test_ten_publications(self):
+        reports = []
+        events = [("published", dict(version=0, tensors=964, ranks=256))]
+        for version in range(1, 11):
+            reports.append(dict(engine="vllm", version=version, tokens=1234+version, tensors_per_rank=964,
+                                post_publish_bitdiff=0))
+            events.extend([
+                ("0diff", dict(version=version-1, tokens=1234+version, bitdiff=0, nonfinite=0)),
+                ("published", dict(version=version, tensors=964, ranks=256)),
+                ("step_complete", reports[-1]),
+            ])
+        events.append(("PASS", dict(engine="vllm", steps=10, world_size=256)))
+        lines = [f"FLASH {name} {json.dumps(data)}\n" for name, data in events]
+        audit_publications("".join(lines), reports, steps=10)
+        for i in range(len(lines)):
+            with self.subTest(missing=i), self.assertRaises(ValueError):
+                audit_publications("".join(lines[:i] + lines[i+1:]), reports, steps=10)
+        with self.assertRaises(ValueError):
+            audit_publications("".join(lines), reports[:2], steps=10)
 
     def test_long_audit(self):
         report = dict(engine="vllm", strict256=True, version=1, norm=1, changed_dense=1, changed_expert=1,

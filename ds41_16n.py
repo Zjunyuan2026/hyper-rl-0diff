@@ -238,6 +238,16 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
                             sys.exit("Incomplete held-out evaluations")
                     print(f"PASS {len(reports)} four-request batches on 16 nodes / 256 ranks", flush=True)
                     return
+                if spec.get("strict256"):
+                    steps = spec.get("strict_steps", 2)
+                    if (steps not in (2, 10) or [r["version"] for r in reports] != list(range(1, steps + 1))
+                            or not all(r["strict256"] and r["engine"] == "vllm" and r["tensors_per_rank"] == 964
+                                       and r["tokens"] > 256 and r["norm"] > 0 and r["mixed_groups"] > 0
+                                       and r["changed_dense"] > 0 and r["changed_expert"] > 0
+                                       and r["bitdiff"] == r["post_publish_bitdiff"] == 0 for r in reports)):
+                        sys.exit("Invalid strict training reports")
+                    print(f"PASS {steps} strict GRPO updates, 16 nodes / 256 ranks", flush=True)
+                    return
                 if ([r["version"] for r in reports] != [1, 2] or
                         not all(r["tokens"] > 0 and r["norm"] > 0 and (
                             r.get("engine") == "native" and r["tensors_per_rank"] == 964 and
@@ -338,8 +348,9 @@ def main():
     parser.add_argument("action", choices=["render", "check", "run", "train-check", "train"],
                         nargs="?", default="render")
     parser.add_argument("--meta", type=Path)
+    parser.add_argument("--strict-steps", type=int, choices=(2, 10), help="Strict updates (default 2)")
     parser.add_argument("--strict256", action="store_true",
-                        help="Two independent vLLM strict updates, 256 actions, Miles chat and compact EP")
+                        help="Independent vLLM strict updates, 256 actions, Miles chat and compact EP")
     parser.add_argument("--vllm", action="store_true", help="Independent vLLM, rank-local publication, short responses")
     parser.add_argument("--native", action="store_true", help="Native Ascend V4.1 forward, measure logprob drift")
     parser.add_argument("--paged-opp", action="store_true", help="Use the private combined train-paged OPP")
@@ -363,6 +374,8 @@ def main():
     parser.add_argument("--data", type=Path, help="Mount the GSM8K Parquet directory for input checks")
     args = parser.parse_args()
     training = args.action in ("train", "train-check")
+    if args.strict_steps is not None and not args.strict256:
+        parser.error("--strict-steps requires --strict256")
     if args.strict256 and (not args.vllm or args.native or not training):
         parser.error("--strict256 requires --vllm train or train-check and excludes --native")
     if args.gsm8k_epoch and not args.batch4_trial:
@@ -395,6 +408,8 @@ def main():
     if args.vllm and not training:
         parser.error("--vllm requires train or train-check")
     maximum = 540 if args.gsm8k_epoch else 110
+    if args.strict_steps == 10:
+        maximum = 420
     if training and (not args.model or not args.meta or not 5 <= args.minutes <= maximum):
         parser.error(f"Supply --model --data --meta and a training duration of 5 to {maximum} minutes")
     if (args.model is None) != (args.data is None):
@@ -418,7 +433,9 @@ def main():
         if args.strict256:
             config.update(strict256=True, prompt_format="miles_chat", compact_ep=True, pinned_spill=True,
                           activation_offload=True, offload_layers=12)
-            print("Strict independent vLLM TP1, EP128, two Miles chat updates, 256-token cap", flush=True)
+            config["strict_steps"] = args.strict_steps or 2
+            print(f"Strict independent vLLM TP1, EP128, {config['strict_steps']} Miles chat updates, 256-token cap",
+                  flush=True)
         else:
             print("Independent vLLM TP1, EP128, two short-answer updates", flush=True)
     if args.native:
@@ -465,6 +482,8 @@ def main():
             if args.native:
                 engine = "HP + native vLLM-Ascend"
             label = f"{batches} GRPO batches" if args.batch4_trial else "Two GRPO updates"
+            if args.strict256:
+                label = f"{config['strict_steps']} strict GRPO updates"
             print(f"{label}, 256 ranks, {engine}")
         else:
             print("Master + 15 workers. HCCL check only.")

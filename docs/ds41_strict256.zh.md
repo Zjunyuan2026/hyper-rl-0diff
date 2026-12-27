@@ -36,6 +36,20 @@ sudo kubectl exec -n lql zhangjunyuan-hyper-rl-0diff-master-0 -- bash -c '
 bash "$P/scripts/ds41_strict256.sh" train
 ```
 
+## 连续十步
+
+从包含十步扩展的分支获取快照，在同一根目录按以下方式预检。默认仍为两步。
+
+```bash
+git fetch origin ds41-strict256 &&
+  REV=$(git rev-parse FETCH_HEAD) && echo "$REV" &&
+  P=$(mktemp -d results/strict-XXXXXX) &&
+  (set -o pipefail; git archive "$REV" | tar -x -C "$P") &&
+  bash "$P/scripts/ds41_strict256.sh" train-check 10
+```
+
+确认预检和资源授权后，可运行 `bash "$P/scripts/ds41_strict256.sh" train 10`。十步从初始权重开始，每步仍为 32 题 × 8 条回答，最多尝试 12 批来完成 10 次有效更新。审计 0 到 10 的全部 11 次发布、320 道不同题目及 2,560 条进入更新的回答。该模式不额外跑测试集。监视超时为 420 分钟，清理与离线审计可能需要额外时间。
+
 ## 如何验收
 
 - 每个 rank 上 vLLM 使用独立 HP 推理副本。推理保留 384 宽的注意力，只计算新位置的 MoE 前馈，按行复用未变化的冻结 Engram 查表结果。每次新请求和每次重新发布都丢弃历史前缀。这里没有开启注意力 KV Cache。

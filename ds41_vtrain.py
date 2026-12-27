@@ -155,7 +155,7 @@ def run(path, rank, device, expected, world, ep, pair):
     full = spec.get("full_rollout", False)
     strict = spec.get("strict256", False)
     if type(strict) is not bool or (strict and (native or full or spec.get("batch4_trial") or spec.get("gsm8k_epoch"))):
-        raise ValueError("Strict long responses require the independent two-update worker")
+        raise ValueError("Strict long responses require the independent worker")
     long_answers = full or strict
     pinned = spec.get("pinned_spill", False)
     pipeline = spec.get("pipeline_adam", False)
@@ -186,7 +186,10 @@ def run(path, rank, device, expected, world, ep, pair):
     actor = load(*model_args, compact_ep=compact_ep)
     opt = ShardedAdam(actor, pair, world_group=world, pipeline=pipeline)
     pool = PinnedSpill() if pinned else None
-    trials = 8 if full else 4
+    steps = spec.get("strict_steps", 2)
+    if type(steps) is not int or (steps != 2 and not (strict and steps == 10)):
+        raise ValueError("Unsupported update count")
+    trials = 8 if full else steps + 2
     if long_answers:
         status("offload", activation=activation_offload, layers=offload_layers, optimizer="cpu")
         status("performance", compact_ep=compact_ep, pinned_spill=pinned, pipeline_adam=pipeline,
@@ -244,7 +247,7 @@ def run(path, rank, device, expected, world, ep, pair):
 
     for trial in range(trials):
         version = opt.version
-        if version == 2:
+        if version == steps:
             break
         if engine.version != version:
             raise RuntimeError("Stale vLLM version")
@@ -400,7 +403,7 @@ def run(path, rank, device, expected, world, ep, pair):
                           backward_s=gradients_ready-forward_done, record_cleanup_s=backward_done-gradients_ready,
                           optimizer_s=updated-backward_done, publish_s=published-updated,
                           post_check_s=checked-published, step_s=checked-started)
-            status("strict_timing", version=opt.version, rollout_s=generated-started,
+            status("strict_timing", version=opt.version, reward=correct/256, rollout_s=generated-started,
                    generated_tokens_s=total/(generated-started), seconds_per_decode_round=(generated-started)/limit,
                    step_s=checked-started)
         if native:
@@ -421,9 +424,9 @@ def run(path, rank, device, expected, world, ep, pair):
         status("step_complete", **report)
         if not rank:
             (output / "steps.json").write_text(json.dumps(reports, indent=2))
-    if len(reports) != 2:
-        raise RuntimeError("Two nonzero updates required")
+    if len(reports) != steps:
+        raise RuntimeError(f"Expected {steps} nonzero updates")
     engine.release()
     dist.barrier(group=world)
     (output / f"rank-{rank}.ok").touch()
-    status("PASS", engine=backend, steps=2, world_size=256)
+    status("PASS", engine=backend, steps=steps, world_size=256)

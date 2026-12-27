@@ -156,7 +156,8 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
     check(report["mixed_groups"] == mixed > 0 and report["correct"] == correct, "Reward totals")
     if strict:
         check(total > world and max_error == 0, "Strict long-response audit failed")
-        print(f"Strict step={step} EOS={eos} limit_no_EOS={world-eos} MAE={abs_error/total} max={max_error}")
+        print(f"Strict step={step} EOS={eos} limit_no_EOS={world-eos} MAE={abs_error/total} max={max_error} "
+              f"reward={correct/world:.6f} mean_length={total/world:.2f}")
     if full:
         check(post_tokens > world and total > world, "Single-token-only batch")
         print(f"PASS version {step} post-publication rollout ranks={world} tokens={post_tokens}")
@@ -169,8 +170,8 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
     return prompts
 
 
-def audit_publications(log, reports, native=False):
-    """Require complete vLLM handovers interleaved with the two on-policy comparisons."""
+def audit_publications(log, reports, native=False, steps=2):
+    """Require complete vLLM handovers interleaved with all on-policy comparisons."""
     entries = re.findall(r"FLASH (native_decoder|published|0diff|drift|step_complete|PASS) (\{[^\n{}]*\})", log)
     expected = []
     backend = "native" if native else "vllm"
@@ -178,7 +179,8 @@ def audit_publications(log, reports, native=False):
         expected.append(("native_decoder", dict(implementation="AscendDeepseekV41LLMForCausalLM",
                                                 layers=40, experts=384)))
     # 966 model tensors minus two immutable host Engram tables.
-    for version in range(3):
+    check(len(reports) == steps, "Publication count")
+    for version in range(steps + 1):
         expected.append(("published", dict(version=version, tensors=964, ranks=256)))
         if version:
             report = reports[version - 1]
@@ -186,14 +188,16 @@ def audit_publications(log, reports, native=False):
             check(report["tensors_per_rank"] == 964 and 0 <= report["post_publish_bitdiff"] <= (256 if native else 0),
                   "Incomplete or stale vLLM publication")
             expected.append(("step_complete", report))
-        if version < 2:
+        if version < steps:
             drift = reports[version]["bitdiff"] if native else 0
             expected.append(("drift" if native else "0diff",
                              dict(version=version, tokens=reports[version]["tokens"], bitdiff=drift, nonfinite=0)))
-    expected.append(("PASS", dict(engine=backend, steps=2, world_size=256)))
+    expected.append(("PASS", dict(engine=backend, steps=steps, world_size=256)))
     check([(event, json.loads(raw)) for event, raw in entries] == expected, "Incomplete vLLM publication log")
     if native:
         print("PASS HP -> native Ascend V4.1 versions 0, 1, 2 on 256 ranks, 964 source tensors/rank")
+    elif steps == 10:
+        print("PASS HP -> vLLM versions 0 through 10 on 256 ranks, 964 tensors/rank, all post-update BitDiff=0")
     else:
         print("PASS HP -> vLLM versions 0, 1, 2 on 256 ranks, 964 tensors/rank, both post-update BitDiff=0")
 
@@ -210,9 +214,11 @@ def audit(folder, meta=None):
     for rank in range(256):
         check((folder / f"rank-{rank}.ok").is_file(), f"Missing rank {rank}")
     reports = json.loads((folder / "steps.json").read_bytes())
-    check(len(reports) == 2, "Expected exactly two updates")
     spec = json.loads((folder / "probe.json").read_bytes())
     strict = spec.get("strict256", False)
+    steps = spec.get("strict_steps", 2)
+    check(type(steps) is int and (steps == 2 or (strict and steps == 10)), "Unexpected update count")
+    check(len(reports) == steps, "Incomplete training updates")
     if strict:
         check(spec.get("vllm") and not spec.get("native") and not spec.get("full_rollout"), "Strict manifest")
     if spec.get("full_rollout") or strict:
@@ -229,16 +235,18 @@ def audit(folder, meta=None):
             check(all(r.get(key, False) is spec.get(key, False) for r in reports), f"{key} differs from manifest")
     if spec.get("vllm"):
         audit_publications((folder / "runs/probe/node0.log").read_text(encoding="utf-8", errors="replace"), reports,
-                           native=spec.get("native", False))
+                           native=spec.get("native", False), steps=steps)
     else:
         check(all(r.get("engine") is None for r in reports), "Unexpected engine in shared HP run")
-    first, second = [audit_step(folder, report, step, inputs=inputs, full=spec.get("full_rollout", False),
-                                prompt_format=spec.get("prompt_format"), strict=strict)
-                     for step, report in enumerate(reports, 1)]
-    check(first.isdisjoint(second), "Prompts repeated across updates")
+    seen = set()
+    for step, report in enumerate(reports, 1):
+        questions = audit_step(folder, report, step, inputs=inputs, full=spec.get("full_rollout", False),
+                               prompt_format=spec.get("prompt_format"), strict=strict)
+        check(seen.isdisjoint(questions), "Prompts repeated across updates")
+        seen.update(questions)
     if inputs is not None:
-        print("PASS 64 GSM8K prompts and 512 recomputed rewards")
-    print("PASS HP two-step action and update records")
+        print(f"PASS {32*steps} GSM8K prompts and {256*steps} recomputed rewards")
+    print("PASS HP two-step action and update records" if steps == 2 else "PASS HP ten-step action and update records")
 
 
 if __name__ == "__main__":

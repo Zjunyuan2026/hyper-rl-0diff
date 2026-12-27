@@ -5,7 +5,13 @@ src=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 root=$(pwd -P)
 [[ "$src" == "$root" || "$(dirname "$src")" == "$root/results" ]] || exit 2
 mode=${1:-train-check}
-[[ $# -le 1 && ( "$mode" == train-check || "$mode" == train ) ]] || exit 2
+steps=${2:-2}
+case "$steps" in
+    2) minutes=90 ;;
+    10) minutes=420 ;;
+    *) exit 2 ;;
+esac
+[[ $# -le 2 && ( "$mode" == train-check || "$mode" == train ) ]] || exit 2
 template=${TEMPLATE:-configs/hyper_rl_0diff.json}
 namespace=$(python -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["metadata"]["namespace"])' "$template")
 meta=${META:-results/flash-meta-KyPa0O}
@@ -25,7 +31,7 @@ echo "Live log: $log"
     date
     echo "Code: $src"
     python -uB "$src/ds41_16n.py" "$mode" --vllm --strict256 --template "$template" \
-        --zone "${ZONE:-production}" --minutes 90 --meta "$meta" \
+        --zone "${ZONE:-production}" --minutes "$minutes" --strict-steps "$steps" --meta "$meta" \
         --model "${MODEL:-../models/DeepSeek/DeepSeek-V4.1-Flash-BF16-Miles}" \
         --data "${DATA:-../dataset/gsm8k-6400-500}"
 } 2>&1 | tee -a "$log"
