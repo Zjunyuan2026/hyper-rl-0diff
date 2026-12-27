@@ -93,6 +93,17 @@ class FlashWorker(nn.Module):
         hidden = self.hp.model(input_ids=self.tokens, use_cache=False).last_hidden_state
         return hidden[0, start:end].contiguous()
 
+    def select_width(self, width: int) -> int:
+        """Choose the same replay width as HP between independent requests."""
+        if (self.prefix_experts is None or width not in (384, 512)
+                or width > self.config.hp_recipe["capacity"]):
+            raise ValueError("Invalid strict request width")
+        self.tokens = None
+        self.cursor = 0
+        self.width = self.prefix_experts.width = width
+        self.prefix_experts.rows.clear()
+        return width
+
     def compute_logits(self, hidden_states):
         return self.hp.lm_head(hidden_states)
 
@@ -153,8 +164,8 @@ class Engine:
         folder = Path(self.tmp.name)
         spec = replay_config(dict(config=config, capacity=width))
         if strict256:
-            if width != 384:
-                raise ValueError("Strict decoding requires width 384")
+            if width not in (384, 512):
+                raise ValueError("Strict decoding requires width 384 or 512")
             spec["hp_recipe"]["strict256"] = True
         (folder / "config.json").write_text(json.dumps(spec), encoding="utf-8")
         save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
@@ -183,6 +194,11 @@ class Engine:
         import gc
         gc.collect()
         torch.npu.empty_cache()
+
+    def select_width(self, width: int) -> None:
+        """Reset inference state before a strict microbatch."""
+        if self.llm.apply_model(lambda worker: worker.select_width(width)) != [width]:
+            raise RuntimeError("Failed to set strict replay width")
 
     def generate(self, prompt, count, seed):
         from vllm import SamplingParams

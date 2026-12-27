@@ -80,6 +80,12 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
     check(report.get("strict256", False) is strict, "Inconsistent strict mode")
     if strict:
         check(not full and report.get("engine") == "vllm" and prompt_format == "miles_chat", "Strict rollout mode")
+    four = strict and report.get("questions") == 128
+    responses = world * (4 if four else 1)
+    if four:
+        check(world == 256 and group == 8 and report["responses"] == responses, "Invalid strict batch size")
+        check(len(report["widths"]) == 4 and all(w in (384, 512) for w in report["widths"]), "Bad replay widths")
+        check(len(report["hp_s"]) == 4 and len(report["accumulate_s"]) == 3, "Incomplete gradient accumulation")
     limit = 12 if independent and not (full or strict) else 256
     eos = 0
     max_error = 0.0
@@ -91,20 +97,25 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
     prompts = set()
     total = correct = mixed = drift = 0
     abs_error = 0.0
-    for start in range(0, world, group):
+    for start in range(0, responses, group):
         batch = []
-        for rank in range(start, start + group):
-            label = f"step-{step}-rank-{rank}"
+        for slot in range(start, start + group):
+            lane, rank = divmod(slot, world)
+            label = f"step-{step}-lane-{lane+1}-rank-{rank}" if four else f"step-{step}-rank-{rank}"
             record = json.loads((folder / (label + ".json")).read_bytes())
             check(record["version"] == step - 1, label + " stale version")
             check(record.get("engine") == report.get("engine"), label + " wrong engine")
             check(record.get("full_rollout", False) == full, label + " wrong rollout mode")
             check(record.get("prompt_format") == prompt_format, label + " wrong prompt format")
             check(record.get("strict256", False) is strict, label + " wrong strict mode")
+            width = report["widths"][lane] if four else 384
+            if four:
+                check(record["seed"] == 82000 + (step-1)*1024 + slot, label + " wrong sampling seed")
             if full or strict:
                 check(record.get("activation_offload", True) is report.get("activation_offload", True),
                       label + " wrong activation offload mode")
-                check(record.get("offload_layers") == report.get("offload_layers"),
+                depth = 40 if width == 512 else report.get("offload_layers")
+                check(record.get("offload_layers") == depth,
                       label + " wrong offload layer count")
                 if "offload_layers" in report:
                     copied = record.get("offloaded_bytes")
@@ -120,7 +131,8 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
             prefix = record["prompt_length"]
             ids = record["tokens"]
             a, b = record["sampled"], record["rescored"]
-            check(1 < prefix <= 128 and ids[0] == 0 and all(type(x) is int and 0 <= x < 129280 for x in ids),
+            check(1 < prefix <= width - 256 and ids[0] == 0 and
+                  all(type(x) is int and 0 <= x < 129280 for x in ids),
                   label + " invalid token ids")
             check(0 < len(a) == len(b) == len(ids) - prefix <= limit, label + " action count")
             check(1 not in ids[prefix:-1] and (len(a) == limit or ids[-1] == 1), label + " EOS")
@@ -155,9 +167,11 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
     check(report["tokens"] == total and report["bitdiff"] == drift, "Action totals")
     check(report["mixed_groups"] == mixed > 0 and report["correct"] == correct, "Reward totals")
     if strict:
-        check(total > world and max_error == 0, "Strict long-response audit failed")
-        print(f"Strict step={step} EOS={eos} limit_no_EOS={world-eos} MAE={abs_error/total} max={max_error} "
-              f"reward={correct/world:.6f} mean_length={total/world:.2f}")
+        if four:
+            check(len(prompts) == 128 and report["reward"] == correct/responses, "Wrong strict prompt count or reward")
+        check(total > responses and max_error == 0, "Strict long-response audit failed")
+        print(f"Strict step={step} EOS={eos} limit_no_EOS={responses-eos} MAE={abs_error/total} max={max_error} "
+              f"reward={correct/responses:.6f} mean_length={total/responses:.2f}")
     if full:
         check(post_tokens > world and total > world, "Single-token-only batch")
         print(f"PASS version {step} post-publication rollout ranks={world} tokens={post_tokens}")
@@ -219,7 +233,10 @@ def audit(folder, meta=None):
     steps = spec.get("strict_steps", 2)
     check(type(steps) is int and (steps == 2 or (strict and steps == 10)), "Unexpected update count")
     check(len(reports) == steps, "Incomplete training updates")
+    questions = spec.get("questions_per_step", 32)
     if strict:
+        check(questions in (32, 128) and all(r.get("questions", 32) == questions for r in reports),
+              "Wrong number of questions per strict update")
         check(spec.get("vllm") and not spec.get("native") and not spec.get("full_rollout"), "Strict manifest")
     if spec.get("full_rollout") or strict:
         mode = spec.get("activation_offload", True)
@@ -245,7 +262,7 @@ def audit(folder, meta=None):
         check(seen.isdisjoint(questions), "Prompts repeated across updates")
         seen.update(questions)
     if inputs is not None:
-        print(f"PASS {32*steps} GSM8K prompts and {256*steps} recomputed rewards")
+        print(f"PASS {questions*steps} GSM8K prompts and {8*questions*steps} recomputed rewards")
     print("PASS HP two-step action and update records" if steps == 2 else "PASS HP ten-step action and update records")
 
 

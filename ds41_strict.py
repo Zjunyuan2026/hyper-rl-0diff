@@ -69,8 +69,11 @@ class PrefixExperts:
             if start == 0:
                 self.rows[index] = torch.zeros_like(hidden)
             result = self.rows[index]
-            # vLLM profiles the full width with synthetic identical tokens. Bound the hot
-            # owner's transient working set. Real prompts fit in 128 and take one EP round.
+            # At width 512, peers may have both short and long prompts. All must enter
+            # two EP rounds during prefill. Padding is overwritten before becoming visible.
+            if start == 0 and self.width == 512:
+                end = max(end, 256)
+            # Bound the hot owner's transient working set during vLLM profiling.
             for left in range(start, end, 128):
                 span = slice(left, min(end, left + 128))
                 local = {}

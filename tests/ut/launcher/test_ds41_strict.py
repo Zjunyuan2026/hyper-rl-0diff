@@ -18,10 +18,13 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 import torch
 
 from ds41_strict import PrefixExperts, _FrozenLookup
+from ds41_strict_batch import CheckedUpdate
+from ds41_batch_step import train_four
 from scripts.ds41_audit import audit_publications, audit_step
 
 
@@ -53,6 +56,53 @@ class TestStrictRollout(unittest.TestCase):
             cache.advance(130, 131)
         cache.enable(False)
         self.assertTrue(torch.equal(mlp.forward(hidden, input_ids=ids), hidden + ids.unsqueeze(-1)))
+
+    @torch.no_grad()
+    def test_long_prefill_equal_ep_calls(self):
+        calls = []
+
+        def forward(hidden):
+            calls.append(hidden.size(1))
+            return hidden + 1
+
+        mlp = SimpleNamespace(forward=forward, experts=SimpleNamespace(compact_ep=True))
+        model = SimpleNamespace(layers=[SimpleNamespace(mlp=mlp)])
+        replica = SimpleNamespace(training=False, parameters=lambda: [], model=model)
+        cache = PrefixExperts(replica, 512)
+        for length in (40, 128, 233, 256):
+            hidden = torch.zeros(1, 512, 4)
+            calls.clear()
+            cache.advance(0, length)
+            mlp.forward(hidden)
+            hidden[:, length] = 3
+            cache.advance(length, length+1)
+            result = mlp.forward(hidden)
+            self.assertEqual(calls, [128, 128, 1])
+            self.assertTrue((result[:, length] == 4).all())
+
+    def test_strict_four_backwards_and_one_update(self):
+        for mismatch in (False, True):
+            optimizer = Mock(device="cpu", version=0)
+            optimizer.world.size.return_value = 256
+            optimizer.step.return_value = {"version": 1}
+            samples = [dict(row=i, ids=[2, 1], forward_loss_s=0., sampled=torch.tensor([-1., -2.])) for i in range(4)]
+            check = CheckedUpdate(optimizer, samples, 2048, Mock())
+            scores = [s["sampled"].clone() for s in samples]
+            if mismatch:
+                scores[-1][-1] = -2.000000238418579
+            with patch("ds41_batch_step.backward_action", side_effect=scores) as backward, patch(
+                    "ds41_strict_batch.dist.all_reduce", side_effect=lambda x, group: x.mul_(256)):
+                args = (Mock(), check, samples, [None]*4, [384, 384, 384, 512], 2048, 3)
+                if mismatch:
+                    with self.assertRaisesRegex(RuntimeError, "before optimizer update"):
+                        train_four(*args)
+                    optimizer.step.assert_not_called()
+                else:
+                    self.assertEqual(train_four(*args)["bitdiff"], 0)
+                    optimizer.step.assert_called_once_with(microbatches=4)
+                self.assertEqual(optimizer.accumulate.call_count, 3)
+                self.assertEqual(backward.call_count, 4)
+                self.assertTrue(all(call.args[4] == 256/2048 for call in backward.call_args_list))
 
     def test_frozen_lookup(self):
         counts = []

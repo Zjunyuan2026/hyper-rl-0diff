@@ -200,6 +200,9 @@ def run(path, rank, device, expected, world, ep, pair):
         if spec.get("batch4_trial"):
             from ds41_batch_trial import trial
             return trial(spec, output, actor, opt, pool, ep, status)
+        if strict and spec.get("questions_per_step") == 128:
+            from ds41_strict_batch import run_batches
+            return run_batches(output, meta, model_args, actor, opt, pool, steps, status)
         tok, entries = dataset(meta, count=trials * 32, chat=True)
         status("prompt", mode="miles_chat", suffix=entries[0][1][-2:])
     else:

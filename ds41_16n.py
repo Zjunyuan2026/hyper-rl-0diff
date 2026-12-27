@@ -241,8 +241,10 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
                 if spec.get("strict256"):
                     steps = spec.get("strict_steps", 2)
                     if (steps not in (2, 10) or [r["version"] for r in reports] != list(range(1, steps + 1))
+                            or spec.get("questions_per_step") != 128
+                            or not all(r.get("questions") == 128 and r.get("responses") == 1024 for r in reports)
                             or not all(r["strict256"] and r["engine"] == "vllm" and r["tensors_per_rank"] == 964
-                                       and r["tokens"] > 256 and r["norm"] > 0 and r["mixed_groups"] > 0
+                                       and r["tokens"] > 1024 and r["norm"] > 0 and r["mixed_groups"] > 0
                                        and r["changed_dense"] > 0 and r["changed_expert"] > 0
                                        and r["bitdiff"] == r["post_publish_bitdiff"] == 0 for r in reports)):
                         sys.exit("Invalid strict training reports")
@@ -434,6 +436,8 @@ def main():
             config.update(strict256=True, prompt_format="miles_chat", compact_ep=True, pinned_spill=True,
                           activation_offload=True, offload_layers=12)
             config["strict_steps"] = args.strict_steps or 2
+            config["questions_per_step"] = 128
+            print("Strict batch: 128 questions x 8 = 1024 responses, four microbatches per update", flush=True)
             print(f"Strict independent vLLM TP1, EP128, {config['strict_steps']} Miles chat updates, 256-token cap",
                   flush=True)
         else:
