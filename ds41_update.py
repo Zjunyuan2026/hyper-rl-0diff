@@ -49,7 +49,7 @@ def buckets(model, limit=16 * 1024 * 1024):
             yield expert, batch
 
 
-def _reduce(batch, group, world, *, compact=False, weights=True):
+def _reduce(batch, group, world, *, compact=False, weights=True, destination=None):
     device = batch[0][1].device
     size = dist.get_world_size(group)
     rank = group.rank() if group is not None else dist.get_rank()
@@ -79,7 +79,14 @@ def _reduce(batch, group, world, *, compact=False, weights=True):
     dist.reduce_scatter_tensor(gradient, send, group=group)
     # Expert dispatch already summed gradients from the source ranks within an EP group.
     gradient.div_(world)
-    return local.cpu() if local is not None else None, gradient.cpu(), decay
+    if destination is None:
+        host = gradient.cpu()
+    else:
+        if destination.numel() < width or destination.dtype != torch.float32 or destination.device.type != "cpu":
+            raise ValueError("Invalid CPU gradient buffer")
+        host = destination[:width]
+        host.copy_(gradient)
+    return local.cpu() if local is not None else None, host, decay
 
 
 @torch.no_grad()
@@ -126,6 +133,17 @@ class ShardedAdam:
         self.timing = {}
         self._pending = []
         self._microbatches = 0
+        self._buffers = {}
+        self._scratch = None
+
+    def _destination(self, index):
+        """Reuse the first microbatch's FP32 shard and one blocking transfer buffer."""
+        if self._microbatches == 0:
+            return self._buffers.get(index)
+        width = self._pending[index][0].numel()
+        if self._scratch is None or self._scratch.numel() < width:
+            self._scratch = torch.empty(width, dtype=torch.float32, device="cpu")
+        return self._scratch
 
     @torch.no_grad()
     def accumulate(self) -> None:
@@ -133,17 +151,19 @@ class ShardedAdam:
         world = dist.get_world_size(self.world)
         for i, (expert, batch) in enumerate(self.parts):
             group = self.replica_group if expert else self.world
-            _, grad, decay = _reduce(batch, group, world, weights=False)
+            _, grad, decay = _reduce(batch, group, world, weights=False,
+                                     destination=self._destination(i))
             if self._microbatches:
                 previous, mask = self._pending[i]
                 previous.add_(grad)
                 mask.logical_or_(decay)
             else:
+                self._buffers[i] = grad
                 self._pending.append((grad, decay))
         self._microbatches += 1
 
     @torch.no_grad()
-    def step(self, *, microbatches: int = 1) -> dict:
+    def step(self, *, microbatches: int = 1, zero_advantage: bool = False) -> dict:
         """Reduce, clip, update and restore parameters in the original collective order."""
         if self._microbatches + 1 != microbatches:
             raise RuntimeError("Incomplete gradient accumulation before final backward update")
@@ -156,15 +176,20 @@ class ShardedAdam:
         for i, (expert, batch) in enumerate(self.parts):
             group = self.replica_group if expert else self.world
             before = time.monotonic()
-            weights, grad, decay = _reduce(batch, group, world, compact=self.pipeline)
+            target = self._destination(i) if self._microbatches else None
+            weights, grad, decay = _reduce(batch, group, world, compact=self.pipeline or bool(self._microbatches),
+                                          weights=not zero_advantage, destination=target)
             if self._microbatches:
                 previous, mask = self._pending[i]
-                grad.add_(previous)
+                grad = previous.add_(grad)
                 decay.logical_or_(mask)
                 self._pending[i] = None
             elapsed = time.monotonic() - before
             reduce_s += elapsed
             slowest_s = max(slowest_s, elapsed)
+            if zero_advantage:
+                norms[int(expert)] += float(torch.count_nonzero(grad).item())
+                continue
             if i not in self.state:
                 master = weights.float()
                 self.state[i] = (master, torch.zeros_like(master), torch.zeros_like(master))
@@ -178,6 +203,11 @@ class ShardedAdam:
         total = torch.tensor(norms, dtype=torch.float32, device=self.device)
         dist.all_reduce(total, group=self.world)
         dense, routed = total.tolist()
+        if zero_advantage:
+            if dense or routed:
+                raise RuntimeError("Unexpected nonzero or nonfinite gradient with zero advantages")
+            self.timing = dict(reduce_d2h=reduce_s, max_bucket=slowest_s)
+            return dict(version=self.version, norm=0.0, clip=1.0, changed_dense=0, changed_expert=0)
         norm = math.sqrt(dense + routed)
         if not math.isfinite(norm) or min(dense, routed) <= 0:
             raise RuntimeError(f"Invalid gradient dense={dense} expert={routed}")

@@ -460,8 +460,11 @@ class NativeEngine(Engine):
             (folder / name).symlink_to((meta / name).resolve())
         save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
         batch = 1 if probe_rows is None else probe_rows.width
-        if probe_rows is not None and (stage is not None or group is not None or batch != 4 or capacity != 512):
-            raise ValueError("Four-request scheduling is restricted to the development probe")
+        if probe_rows is not None:
+            if batch != 4 or capacity != 512 or (stage is None) != (group is None):
+                raise ValueError("Expected four synchronized requests and a 512-token context")
+            if group is not None and (group.size() != 128 or not all(v[3] is not None for v in probe_rows.table.values())):
+                raise ValueError("Full four-request validation requires EP128 and both frozen Engram tables")
         self.trace = LayerTrace() if batch == 1 and capacity > 256 and (rank == 0 or stage is None) else None
         cls = install(meta, stage, group, actor, progress=self.trace is not None, full=capacity > 256,
                       trace=self.trace, rows=probe_rows)
@@ -501,11 +504,23 @@ class NativeEngine(Engine):
             raise RuntimeError("Native release failed")
         gc.collect()
         torch.npu.empty_cache()
+        self._released = True
+
+    def restore_unchanged(self, actor: nn.Module) -> int:
+        """Reload the same policy after a verified no-op batch without advancing its version."""
+        if not getattr(self, "_released", False):
+            raise RuntimeError("Same-version reload requires released inference weights")
+        if self.llm.apply_model(lambda m: transfer(m, actor, self.version)) != [964]:
+            raise RuntimeError("Invalid native policy restoration")
+        self._released = False
+        self._prepare_decode()
+        return 964
 
     def publish(self, actor, version):
         if version != self.version + 1 or self.llm.apply_model(lambda m: transfer(m, actor, version)) != [964]:
             raise RuntimeError("Invalid native publication")
         self.version = version
+        self._released = False
         self._prepare_decode()
         return 964
 

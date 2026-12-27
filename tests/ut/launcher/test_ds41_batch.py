@@ -26,12 +26,77 @@ import numpy as np
 import torch
 
 from ds41_batch_plan import advantages, assignments, schedule
-from ds41_batch_probe import BatchRows, _actions, _checkpoints
+from ds41_batch_native import BatchRows, _actions
+from ds41_batch_probe import _checkpoints
+from ds41_batch_step import score_batch, train_four
 from ds41_native import Rows
 from ds41_update import ShardedAdam
 
 
 class TestBatch(unittest.TestCase):
+    def test_uniform_easy_hard_and_truncated_groups(self):
+        records = torch.empty(256, 4, 3, dtype=torch.int32)
+        for rank in range(256):
+            for lane in range(4):
+                records[rank, lane] = torch.tensor([rank // 8 * 4 + lane, int(lane % 2), (1, 7, 255, 256)[lane]])
+        values, count = advantages(records)
+        self.assertEqual(count, 256 * 519)
+        self.assertEqual(values.count_nonzero(), 0)
+        records[0, 2, 1] = 1
+        values, count = advantages(records)
+        self.assertEqual(values.count_nonzero(), 8)
+        self.assertGreater(values[0, 2], 0.)
+        self.assertTrue((values[1:8, 2] < 0).all())
+        tokenizer = SimpleNamespace(decode=lambda ids, **kw: str(len(ids)))
+        actions = [([7] * n + [1] + [8] * (255-n), torch.full((256,), -1.0)) for n in (0, 6, 254)]
+        actions.append(([3] * 256, torch.full((256,), -1.0)))
+        samples = score_batch(actions, list(enumerate(range(4))), ["1", "7", "255", "none"], tokenizer, str)
+        self.assertEqual([s["at_limit"] for s in samples], [False, False, False, True])
+        self.assertEqual([len(s["sampled"]) for s in samples], [1, 7, 255, 256])
+        self.assertEqual([s["reward"] for s in samples], [1, 1, 1, 0])
+
+    def test_no_signal_preserves_momentum_then_resumes(self):
+        class Actor(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.dense = torch.nn.Embedding(16, 4)
+                self.mlp = torch.nn.Module()
+                self.mlp.experts = torch.nn.Linear(4, 16)
+                self.calls = 0
+
+            def forward(self, input_ids, use_cache, logits_to_keep):
+                self.calls += 1
+                logits = self.mlp.experts(self.dense(input_ids[:, logits_to_keep]))
+                return SimpleNamespace(logits=logits)
+
+        actor = Actor()
+        world = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+        opt = ShardedAdam(actor, world, world_group=world, lr=.01, limit=32)
+        prompts = [[0, i + 2] for i in range(4)]
+        samples = [dict(row=i, ids=[i+3, 1], sampled=torch.zeros(2), advantage=0.) for i in range(4)]
+
+        def transfer(out, value, group):
+            out.copy_(value)
+
+        with patch("ds41_update.dist.get_world_size", return_value=1), patch("ds41_update.dist.all_reduce"), \
+                patch("ds41_update.dist.reduce_scatter_tensor", transfer), \
+                patch("ds41_update.dist.all_gather_into_tensor", transfer):
+            for index, mixed in enumerate((0, 1, 0, 1)):
+                weights, state = deepcopy(actor.state_dict()), deepcopy(opt.state)
+                for s in samples:
+                    s["advantage"] = float(mixed)
+                result = train_four(actor, opt, samples, prompts, [384, 384, 384, 512], 8, mixed)
+                self.assertEqual(result["version"], (index+1)//2)
+                self.assertEqual(actor.calls, 4*(index+1))
+                if not mixed:
+                    self.assertEqual(result["norm"], 0.)
+                    torch.testing.assert_close(actor.state_dict(), weights, rtol=0, atol=0)
+                    torch.testing.assert_close(opt.state, state, rtol=0, atol=0)
+            for p in actor.parameters():
+                p.grad = torch.ones_like(p)
+            with self.assertRaisesRegex(RuntimeError, "Unexpected nonzero"):
+                opt.step(zero_advantage=True)
+
     def test_decode_page_boundaries(self):
         lengths = [75, 127, 127, 233]
         self.assertEqual(_checkpoints(lengths, 4), {1, 2, 3})

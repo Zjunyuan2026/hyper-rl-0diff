@@ -27,106 +27,14 @@ if __name__ == "__main__":
     os.environ["ASCEND_RT_VISIBLE_DEVICES"] = os.environ["LOCAL_RANK"]
     configure_native_opp(moe_graph=True)
 
-import numpy as np
 import torch
 import torch.distributed as dist
 from torch.nn import functional as F
 
-from ds41_native import LocalExperts, NativeEngine, Rows, _read_pages, _single_query, synthetic_actor
+from ds41_native import LocalExperts, NativeEngine, _read_pages, _single_query, synthetic_actor
+from ds41_batch_native import BatchRows, _generate
+from ds41_batch_step import train_four
 from ds41_update import ShardedAdam
-
-
-class BatchRows(Rows):
-    """Use the synchronous scheduler's current request order and per-request token histories."""
-
-    width = 4
-    runner = None
-    active = False
-
-    def begin(self, prompts: list) -> None:
-        """Start a fixed-width rollout with one prefill followed by lockstep decoding."""
-        self.prompts = sorted(prompts)
-        self.sequences = {}
-        self.calls = 0
-        self.active = True
-
-    def prepare(self, input_ids: torch.Tensor, positions: torch.Tensor, *args, **kwargs) -> tuple:
-        """Check packed input boundaries before constructing independent Engram windows."""
-        if not self.active:
-            return super().prepare(input_ids, positions)
-        batch = self.runner.input_batch
-        keys = batch.req_ids
-        if len(keys) != len(self.prompts) or len(set(keys)) != len(keys) or None in keys:
-            raise RuntimeError(f"Unexpected scheduler batch {keys}")
-        bounds = self.runner.query_start_loc.cpu[:len(keys) + 1].tolist()
-        ids = input_ids.flatten().tolist()
-        pos = positions.flatten().tolist()
-        if bounds[0] != 0 or bounds[-1] != len(ids) or len(ids) != len(pos):
-            raise RuntimeError(f"Unexpected scheduler offsets {bounds} for {len(ids)} tokens")
-        histories = []
-        for i, key in enumerate(keys):
-            left, right = bounds[i:i+2]
-            n = right - left
-            if (self.calls and (key not in self.sequences or n != 1)) or (not self.calls and n < 2):
-                raise RuntimeError("Partial prefill, preemption or inconsistent decode width")
-            sequence = self.sequences.setdefault(key, [])
-            if pos[left:right] != list(range(len(sequence), len(sequence) + n)):
-                raise RuntimeError("Non-contiguous request positions")
-            sequence.extend(ids[left:right])
-            if batch.token_ids_cpu[i, :len(sequence)].tolist() != sequence:
-                raise RuntimeError("Token history differs from the scheduled request")
-            histories.append(self._history(sequence, n))
-        if not self.calls and sorted(self.sequences.values()) != self.prompts:
-            raise RuntimeError("Scheduled prompts differ from submitted prompts")
-        self.calls += 1
-        return self._lookup(np.concatenate(histories), input_ids.device)
-
-
-def _actions(results, prompts, count, rows):
-    if rows.calls != count or len(results) != len(prompts):
-        raise RuntimeError(f"Incomplete batch calls={rows.calls} outputs={len(results)}")
-    actions = []
-    for request, prompt in zip(results, prompts, strict=True):
-        output, = request.outputs
-        ids = list(output.token_ids)
-        if list(request.prompt_token_ids) != prompt or len(ids) != count:
-            raise RuntimeError("Native output length or request order mismatch")
-        raw = torch.tensor([p[t].logprob for t, p in zip(ids, output.logprobs, strict=True)], dtype=torch.float32)
-        if not torch.isfinite(raw).all() or (raw > 0).any():
-            raise RuntimeError("Invalid sampled LogP")
-        actions.append((ids, raw))
-    histories = sorted(p + ids[:-1] for p, (ids, _) in zip(prompts, actions, strict=True))
-    if sorted(rows.sequences.values()) != histories:
-        raise RuntimeError("Decode histories differ from returned actions")
-    return actions
-
-
-def _generate(engine, rows, prompts, seeds, count):
-    from vllm import SamplingParams
-    from vllm_ascend.worker.model_runner_v1 import NPUModelRunner
-
-    if len(prompts) not in (1, 4) or len(seeds) != len(prompts) or len(set(seeds)) != len(seeds):
-        raise ValueError("Expected independent seeds per request")
-    if not 1 <= count <= 256 or any(not 2 <= len(p) <= 256 for p in prompts):
-        raise ValueError("Request outside the 512-token development bucket")
-    original = NPUModelRunner._model_forward
-
-    def forward(runner, *args, **kwargs):
-        rows.runner = runner
-        try:
-            return original(runner, *args, **kwargs)
-        finally:
-            rows.runner = None
-
-    params = [SamplingParams(max_tokens=count, temperature=1.0, top_p=1.0, top_k=-1, seed=seed,
-                             ignore_eos=True, logprobs=0, detokenize=False) for seed in seeds]
-    rows.begin(prompts)
-    try:
-        with patch.object(NPUModelRunner, "_model_forward", forward):
-            results = engine.llm.generate([{"prompt_token_ids": p} for p in prompts], params, use_tqdm=False)
-        return _actions(results, prompts, count, rows)
-    finally:
-        rows.active = False
 
 
 def _checkpoints(lengths: list[int], count: int) -> set[int]:
@@ -271,7 +179,7 @@ def _check_shards(optimizer, totals, report, world, device):
             raise RuntimeError(f"Nonfinite master weights in shard {i}")
 
 
-def _hp(rank, device, backends, world, singleton):
+def _hp(rank, device, backends, world, singleton, *, difficulty=False):
     from ds41_hp_probe import fixture
 
     model = fixture(device, backends, world, compact=True).train()
@@ -307,12 +215,50 @@ def _hp(rank, device, backends, world, singleton):
     _check_shards(optimizer, totals, report, world, device)
     dist.barrier(group=world)
     print(f"PASS BATCH HP rank={rank} tokens={count.item()} four backwards one update {report}", flush=True)
+    if difficulty:
+        _difficulty(model, optimizer, rank)
+
+
+def _difficulty(model, optimizer, rank):
+    """Exercise uniform rewards between real updates, including short EOS and a 512-token HP pass."""
+    lengths = (1, 8, 16, 256)
+    prompts = [[3 + j % 53 for j in range(n)] for n in (75, 77, 127, 233)]
+    samples = []
+    for i, n in enumerate(lengths):
+        ids = [3 + (rank * 11 + j) % 53 for j in range(n)]
+        if i < 3:
+            ids[-1] = 1
+        samples.append(dict(row=i, ids=ids, sampled=torch.full((n,), -4.0), advantage=0.0))
+    weights = [p.detach().cpu().clone() for p in model.parameters()]
+    state = {i: [x.clone() for x in values] for i, values in optimizer.state.items()}
+    options = dict(widths=[384, 384, 384, 512], total=sum(lengths)*2, synchronize=torch.npu.synchronize)
+    blank = train_four(model, optimizer, samples, prompts, mixed=0, **options)
+    if blank["updated"] or blank["version"] != 1 or any(not torch.equal(p.detach().cpu(), x)
+                                                        for p, x in zip(model.parameters(), weights, strict=True)):
+        raise RuntimeError("Zero-advantage batch changed weights")
+    for i, values in optimizer.state.items():
+        for actual, expected in zip(values, state[i], strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for s in samples:
+        s["advantage"] = 1.0 if rank else -1.0
+        s["sampled"] = s["rescored"].clone()
+    following = train_four(model, optimizer, samples, prompts, mixed=1, **options)
+    if not following["updated"] or following["version"] != 2:
+        raise RuntimeError("Failed to resume after a uniform-reward batch")
+    print(f"PASS BATCH difficulty rank={rank} versions=1,1,2 widths=384,512 lengths={lengths} "
+          f"accumulate_s={following['accumulate_s']}", flush=True)
 
 
 def _main(meta):
     if int(os.environ["WORLD_SIZE"]) != 2:
         raise ValueError("The development probe requires exactly two ranks")
     rank, device, backends, world, singleton, _ = initialize()
+    if "--check-rewards" in sys.argv[2:]:
+        _hp(rank, device, backends, world, singleton, difficulty=True)
+        dist.barrier(group=world)
+        if not rank:
+            print("PASS BATCH reward checks", flush=True)
+        return
     long_decode = "--long-decode" in sys.argv[2:]
     if not long_decode:
         _hp(rank, device, backends, world, singleton)

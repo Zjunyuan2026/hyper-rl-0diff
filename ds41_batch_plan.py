@@ -56,7 +56,8 @@ def advantages(records: torch.Tensor) -> tuple[torch.Tensor, int]:
     return values.reshape(256, 4), int(counts.sum())
 
 
-def _check(meta):
+def load_prompts(meta: Path) -> tuple:
+    """Read all train rows in dataset order, with no filtering on difficulty or length."""
     import pyarrow.parquet as pq
     from tokenizers import Tokenizer
     from ds41_train import miles_chat_ids
@@ -64,10 +65,17 @@ def _check(meta):
 
     data = pq.read_table(meta / "train.parquet", columns=["question", "answer"]).to_pydict()
     tokenizer = Tokenizer.from_file(str(meta / "tokenizer.json"))
-    if any(extract_answer(answer) is None for answer in data["answer"]):
+    targets = [extract_answer(answer) for answer in data["answer"]]
+    if any(answer is None for answer in targets):
         raise ValueError("Missing numeric reward target")
     suffix = '\nSolve step by step. End with "#### NUMBER" on its own line.'
-    lengths = [len(miles_chat_ids(tokenizer, q.strip() + suffix)) for q in data["question"]]
+    prompts = [miles_chat_ids(tokenizer, q.strip() + suffix) for q in data["question"]]
+    return tokenizer, prompts, targets
+
+
+def _check(meta):
+    _, prompts, _ = load_prompts(meta)
+    lengths = list(map(len, prompts))
     steps = schedule(lengths)
     rows, seeds, widths = Counter(), set(), Counter()
     for version, step in enumerate(steps):
