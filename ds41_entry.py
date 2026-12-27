@@ -23,7 +23,7 @@ if __name__ == "__main__":
     spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     root = spec["root"]
     entry = "ds41_vrun.py" if spec.get("vllm") else "ds41_train.py"
-    if spec.get("batch4_trial"):
+    if spec.get("batch4_trial") or spec.get("strict256"):
         entry = str(Path(sys.argv[1]).resolve().with_name("ds41_vrun.py"))
     os.environ["PROJECT_ROOT"] = root
     os.environ["DS41_ARTIFACTS"] = str(Path(root) / ".validation")

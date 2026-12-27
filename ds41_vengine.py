@@ -62,6 +62,7 @@ class FlashWorker(nn.Module):
         self.tokens = None
         self.hp = None
         self.version = -1
+        self.prefix_experts = None
 
     def load_weights(self, weights):
         # The local manifest bootstraps the loader. All real tensors arrive from the Actor.
@@ -87,6 +88,8 @@ class FlashWorker(nn.Module):
             raise RuntimeError(f"Non-contiguous request {start}, {end}")
         self.tokens[0, start:end].copy_(input_ids)
         self.cursor = end
+        if self.prefix_experts is not None:
+            self.prefix_experts.advance(start, end)
         hidden = self.hp.model(input_ids=self.tokens, use_cache=False).last_hidden_state
         return hidden[0, start:end].contiguous()
 
@@ -113,6 +116,9 @@ class FlashWorker(nn.Module):
             for a, b in zip(x.reshape(-1).split(8388608), y.reshape(-1).split(8388608)):
                 if not torch.equal(a.view(torch.int16), b.view(torch.int16)):
                     raise RuntimeError("Publication mismatch " + name)
+        if self.config.hp_recipe.get("strict256"):
+            from ds41_strict import PrefixExperts
+            self.prefix_experts = PrefixExperts(self.hp, self.width)
         self.version = version
         return len(src)
 
@@ -128,11 +134,12 @@ def _drop(worker):
         param.data = param.new_empty(0)
     worker.hp = None
     worker.tokens = None
+    worker.prefix_experts = None
     return worker.version
 
 
 class Engine:
-    def __init__(self, config, width, factory, actor, rank):
+    def __init__(self, config, width, factory, actor, rank, *, strict256=False):
         global _FACTORY, _SOURCE
         from safetensors.torch import save_file
         from vllm import LLM, ModelRegistry
@@ -145,6 +152,10 @@ class Engine:
         self.tmp = tempfile.TemporaryDirectory()
         folder = Path(self.tmp.name)
         spec = replay_config(dict(config=config, capacity=width))
+        if strict256:
+            if width != 384:
+                raise ValueError("Strict decoding requires width 384")
+            spec["hp_recipe"]["strict256"] = True
         (folder / "config.json").write_text(json.dumps(spec), encoding="utf-8")
         save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
         self.llm = LLM(model=str(folder), skip_tokenizer_init=True, dtype="bfloat16", enforce_eager=True,

@@ -338,6 +338,8 @@ def main():
     parser.add_argument("action", choices=["render", "check", "run", "train-check", "train"],
                         nargs="?", default="render")
     parser.add_argument("--meta", type=Path)
+    parser.add_argument("--strict256", action="store_true",
+                        help="Two independent vLLM strict updates, 256 actions, Miles chat and compact EP")
     parser.add_argument("--vllm", action="store_true", help="Independent vLLM, rank-local publication, short responses")
     parser.add_argument("--native", action="store_true", help="Native Ascend V4.1 forward, measure logprob drift")
     parser.add_argument("--paged-opp", action="store_true", help="Use the private combined train-paged OPP")
@@ -361,6 +363,8 @@ def main():
     parser.add_argument("--data", type=Path, help="Mount the GSM8K Parquet directory for input checks")
     args = parser.parse_args()
     training = args.action in ("train", "train-check")
+    if args.strict256 and (not args.vllm or args.native or not training):
+        parser.error("--strict256 requires --vllm train or train-check and excludes --native")
     if args.gsm8k_epoch and not args.batch4_trial:
         parser.error("--gsm8k-epoch requires --batch4-trial")
     if args.batch4_trial and not (args.native and args.full_rollout and args.offload_layers == 12
@@ -411,7 +415,12 @@ def main():
     config = prepare_training(job, directory, args.meta, args.minutes) if training else {}
     if args.vllm:
         config["vllm"] = True
-        print("Independent vLLM TP1, EP128, two short-answer updates", flush=True)
+        if args.strict256:
+            config.update(strict256=True, prompt_format="miles_chat", compact_ep=True, pinned_spill=True,
+                          activation_offload=True, offload_layers=12)
+            print("Strict independent vLLM TP1, EP128, two Miles chat updates, 256-token cap", flush=True)
+        else:
+            print("Independent vLLM TP1, EP128, two short-answer updates", flush=True)
     if args.native:
         config.update(native=True, vllm=True)
         if args.paged_opp:
@@ -436,7 +445,7 @@ def main():
         else:
             print(f"Native Ascend V4.1 TP1 with EP128 adapter, two updates, {mode}", flush=True)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    if args.batch4_trial:
+    if args.batch4_trial or args.strict256:
         # Keep all actor and engine modules together, ahead of the mounted main checkout on sys.path.
         for source in Path(__file__).resolve().parent.glob("ds41_*.py"):
             (directory / source.name).write_bytes(source.read_bytes())
@@ -480,7 +489,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if "--batch4-trial" in sys.argv and ROOT != Path.cwd().resolve():
+    if ("--batch4-trial" in sys.argv or "--strict256" in sys.argv) and ROOT != Path.cwd().resolve():
         if ROOT.parent != Path.cwd().resolve() / "results":
             sys.exit("Run the batch trial from the checkout with the branch unpacked under results")
         ROOT = Path.cwd().resolve()

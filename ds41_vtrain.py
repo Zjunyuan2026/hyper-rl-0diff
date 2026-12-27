@@ -153,25 +153,29 @@ def run(path, rank, device, expected, world, ep, pair):
     spec = json.loads(path.read_bytes())
     native = spec.get("native", False)
     full = spec.get("full_rollout", False)
+    strict = spec.get("strict256", False)
+    if type(strict) is not bool or (strict and (native or full or spec.get("batch4_trial") or spec.get("gsm8k_epoch"))):
+        raise ValueError("Strict long responses require the independent two-update worker")
+    long_answers = full or strict
     pinned = spec.get("pinned_spill", False)
     pipeline = spec.get("pipeline_adam", False)
     compact_ep = spec.get("compact_ep", False)
-    if not isinstance(compact_ep, bool) or (compact_ep and not full):
-        raise ValueError("Compact expert routing requires full native rollouts")
+    if not isinstance(compact_ep, bool) or (compact_ep and not long_answers):
+        raise ValueError("Compact expert routing requires long rollouts")
     moe_graph = spec.get("moe_graph", False)
     if not isinstance(moe_graph, bool) or (moe_graph and not full):
         raise ValueError("MoE decode graphs require full native rollouts")
     activation_offload = spec.get("activation_offload", True)
     offload_layers = spec.get("offload_layers", 40 if activation_offload else 0)
     if (not isinstance(pinned, bool) or not isinstance(pipeline, bool)
-            or ((pinned or pipeline) and not full) or (pinned and not offload_layers)):
+            or (pinned and not long_answers) or (pipeline and not full) or (pinned and not offload_layers)):
         raise ValueError("Invalid native training performance settings")
     if (type(offload_layers) is not int or not 0 <= offload_layers <= 40
-            or activation_offload is not (offload_layers > 0) or (not full and offload_layers != 40)):
+            or activation_offload is not (offload_layers > 0) or (not long_answers and offload_layers != 40)):
         raise ValueError("Invalid activation offload settings for this rollout")
     if full and not native:
         raise ValueError("Full rollout requires native vLLM")
-    width, limit = (LONG_WIDTH, LONG_LIMIT) if full else (WIDTH, LIMIT)
+    width, limit = (LONG_WIDTH, LONG_LIMIT) if long_answers else (WIDTH, LIMIT)
     backend = "native" if native else "vllm"
     if not spec.get("vllm") or world.size() != 256 or ep.size() != 128 or pair.size() != 2:
         raise RuntimeError("Require 256 ranks and independent vLLM")
@@ -183,7 +187,7 @@ def run(path, rank, device, expected, world, ep, pair):
     opt = ShardedAdam(actor, pair, world_group=world, pipeline=pipeline)
     pool = PinnedSpill() if pinned else None
     trials = 8 if full else 4
-    if full:
+    if long_answers:
         status("offload", activation=activation_offload, layers=offload_layers, optimizer="cpu")
         status("performance", compact_ep=compact_ep, pinned_spill=pinned, pipeline_adam=pipeline,
                threads=torch.get_num_threads(),
@@ -209,8 +213,9 @@ def run(path, rank, device, expected, world, ep, pair):
                               moe_graph=moe_graph)
         status("native_decoder", implementation=engine.implementation, layers=40, experts=384)
     else:
-        engine = Engine(json.loads((meta / "config.json").read_bytes()), WIDTH,
-                        lambda: load(*model_args, empty_replica=True), actor, rank)
+        engine = Engine(json.loads((meta / "config.json").read_bytes()), width,
+                        lambda: load(*model_args, empty_replica=True, compact_ep=compact_ep), actor, rank,
+                        strict256=strict)
     reports = []
     dist.barrier(group=world)
     status("published", version=0, tensors=len(actor.state_dict()), ranks=256)
@@ -222,7 +227,7 @@ def run(path, rank, device, expected, world, ep, pair):
             if stats["batch_replays"] < count - 1:
                 raise RuntimeError(f"Missing native MoE graph replays: {stats}")
             status("moe_graph", phase=phase, **stats)
-        if full:
+        if full or (strict and phase == "train"):
             lengths = torch.tensor([len(ids), int(ids[-1] == 1), int(len(ids) > 1),
                                     int(not torch.isfinite(lp).all())], device=device, dtype=torch.int32)
             dist.all_reduce(lengths, group=world)
@@ -311,7 +316,7 @@ def run(path, rank, device, expected, world, ep, pair):
             if native and reduce([int(not torch.isfinite(ratio.detach()).all())])[0]:
                 raise RuntimeError("Invalid importance ratio")
             loss = -torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.2) * advantage).sum() * (256 / total)
-            if full:
+            if long_answers:
                 if pinned and offload_layers == 40:
                     # Full-pass hooks can also pack logits after the actor fence.
                     torch.npu.synchronize()
@@ -320,6 +325,9 @@ def run(path, rank, device, expected, world, ep, pair):
                        pinned_gib=pool.bytes / 2**30 if pinned else 0)
                 forward_done = time.monotonic()
             loss.backward()
+        if strict:
+            torch.npu.synchronize()
+            gradients_ready = time.monotonic()
         if full:
             torch.npu.synchronize()
             gradients_ready = time.monotonic()
@@ -335,8 +343,10 @@ def run(path, rank, device, expected, world, ep, pair):
         record = dict(row=row, tokens=prompt + ids, prompt_length=len(prompt), version=version,
                       sampled=saved.tolist(), rescored=scores.detach().tolist(), reward=reward,
                       advantage=advantage, engine=backend, seed=seed)
-        if full:
-            record.update(full_rollout=True, prompt_format=spec["prompt_format"], activation_offload=activation_offload,
+        if strict:
+            record["strict256"] = True
+        if long_answers:
+            record.update(full_rollout=full, prompt_format=spec["prompt_format"], activation_offload=activation_offload,
                           offload_layers=offload_layers, offloaded_bytes=spill["bytes"],
                           response=tok.decode(ids, skip_special_tokens=True))
         (output / f"step-{version + 1}-rank-{rank}.json").write_text(json.dumps(record))
@@ -380,6 +390,19 @@ def run(path, rank, device, expected, world, ep, pair):
             raise RuntimeError(f"New policy failed changed={changed} mismatch={mismatch}")
         report.update(changed_first_action=changed, correct=correct, mixed_groups=mixed, tokens=total,
                       bitdiff=diff, post_publish_bitdiff=mismatch, tensors_per_rank=count, engine=backend)
+        if strict:
+            if not all(report[key] > 0 for key in ("norm", "changed_dense", "changed_expert")) or count != 964:
+                raise RuntimeError("Missing strict actor update or incomplete publication")
+            checked = time.monotonic()
+            report.update(strict256=True, activation_offload=activation_offload, offload_layers=offload_layers,
+                          compact_ep=compact_ep, pinned_spill=pinned, rollout_s=generated-started,
+                          release_s=released-generated, forward_loss_s=forward_done-released,
+                          backward_s=gradients_ready-forward_done, record_cleanup_s=backward_done-gradients_ready,
+                          optimizer_s=updated-backward_done, publish_s=published-updated,
+                          post_check_s=checked-published, step_s=checked-started)
+            status("strict_timing", version=opt.version, rollout_s=generated-started,
+                   generated_tokens_s=total/(generated-started), seconds_per_decode_round=(generated-started)/limit,
+                   step_s=checked-started)
         if native:
             checked = time.monotonic()
             report.update(rollout_s=generated-started, release_rescore_backward_s=backward_done-generated,

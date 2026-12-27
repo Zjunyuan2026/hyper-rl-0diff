@@ -38,7 +38,7 @@ def verify_response(record, table, tokenizer):
     check(0 <= row < len(table["question"]), "Invalid GSM8K row")
     question = table["question"][row].strip()
     prompt = question + '\nSolve step by step. End with "#### NUMBER" on its own line.'
-    if record.get("engine") in ("vllm", "native") and not record.get("full_rollout"):
+    if record.get("engine") in ("vllm", "native") and not (record.get("full_rollout") or record.get("strict256")):
         prompt = question + '\nReturn only the final numeric answer formatted as "#### NUMBER".'
     expected = [0] + tokenizer.encode("<｜User｜>" + prompt + "<｜Assistant｜>", add_special_tokens=False).ids
     if record.get("prompt_format") == "miles_chat":
@@ -46,7 +46,7 @@ def verify_response(record, table, tokenizer):
     prefix = record["prompt_length"]
     check(record["tokens"][:prefix] == expected, f"GSM8K prompt mismatch at row {row}")
     answer = tokenizer.decode(record["tokens"][prefix:], skip_special_tokens=True)
-    if record.get("full_rollout"):
+    if record.get("full_rollout") or record.get("strict256"):
         check(record["response"] == answer, "Saved response disagrees with action ids")
 
     truth = _answer(table["answer"][row])
@@ -68,7 +68,7 @@ def verify_post(record, post, step, limit, tokenizer=None):
     return len(ids)
 
 
-def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False, prompt_format=None):
+def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False, prompt_format=None, strict=False):
     """Recompute exact FP32 equality from the two independent serialized log probabilities."""
     check(report["version"] == step, "Version order")
     native = report.get("engine") == "native"
@@ -77,7 +77,12 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
         check(0 <= report["post_publish_bitdiff"] <= (world if native else 0) and report["tensors_per_rank"] > 0,
               "vLLM publication")
     check(not full or native, "Unexpected full rollout engine")
-    limit = 12 if independent and not full else 256
+    check(report.get("strict256", False) is strict, "Inconsistent strict mode")
+    if strict:
+        check(not full and report.get("engine") == "vllm" and prompt_format == "miles_chat", "Strict rollout mode")
+    limit = 12 if independent and not (full or strict) else 256
+    eos = 0
+    max_error = 0.0
     post_tokens = 0
     formatted = post_formatted = post_correct = 0
     for field in ("norm", "changed_dense", "changed_expert", "changed_first_action"):
@@ -95,7 +100,8 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
             check(record.get("engine") == report.get("engine"), label + " wrong engine")
             check(record.get("full_rollout", False) == full, label + " wrong rollout mode")
             check(record.get("prompt_format") == prompt_format, label + " wrong prompt format")
-            if full:
+            check(record.get("strict256", False) is strict, label + " wrong strict mode")
+            if full or strict:
                 check(record.get("activation_offload", True) is report.get("activation_offload", True),
                       label + " wrong activation offload mode")
                 check(record.get("offload_layers") == report.get("offload_layers"),
@@ -106,7 +112,7 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
                           label + " unexpected offload volume")
             if prompt_format is not None:
                 prefix = record["tokens"][:record["prompt_length"]]
-                check(full and prompt_format == "miles_chat" and prefix[:2] == [0, 128803] and
+                check((full or strict) and prompt_format == "miles_chat" and prefix[:2] == [0, 128803] and
                       prefix[-2:] == [128804, 128822], label + " invalid Miles chat prompt")
             if full:
                 post = json.loads((folder / f"post-{step}-rank-{rank}.json").read_bytes())
@@ -118,12 +124,14 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
                   label + " invalid token ids")
             check(0 < len(a) == len(b) == len(ids) - prefix <= limit, label + " action count")
             check(1 not in ids[prefix:-1] and (len(a) == limit or ids[-1] == 1), label + " EOS")
+            eos += int(ids[-1] == 1)
             for index, (x, y) in enumerate(zip(a, b)):
                 check(math.isfinite(x) and math.isfinite(y) and x <= 0 and y <= 0, f"{label} action {index}")
                 equal = struct.pack("<f", x) == struct.pack("<f", y)
                 check(native or equal, f"{label} action {index}")
                 drift += int(not equal)
                 abs_error += abs(x - y)
+                max_error = max(max_error, abs(x - y))
             check(record["reward"] in (0, 1), label + " invalid reward")
             if inputs is not None:
                 truth = verify_response(record, *inputs)
@@ -146,6 +154,9 @@ def audit_step(folder, report, step, world=256, group=8, inputs=None, full=False
             check(math.isclose(expected, item["advantage"], abs_tol=1e-6), f"Bad advantage {start}")
     check(report["tokens"] == total and report["bitdiff"] == drift, "Action totals")
     check(report["mixed_groups"] == mixed > 0 and report["correct"] == correct, "Reward totals")
+    if strict:
+        check(total > world and max_error == 0, "Strict long-response audit failed")
+        print(f"Strict step={step} EOS={eos} limit_no_EOS={world-eos} MAE={abs_error/total} max={max_error}")
     if full:
         check(post_tokens > world and total > world, "Single-token-only batch")
         print(f"PASS version {step} post-publication rollout ranks={world} tokens={post_tokens}")
@@ -201,7 +212,10 @@ def audit(folder, meta=None):
     reports = json.loads((folder / "steps.json").read_bytes())
     check(len(reports) == 2, "Expected exactly two updates")
     spec = json.loads((folder / "probe.json").read_bytes())
-    if spec.get("full_rollout"):
+    strict = spec.get("strict256", False)
+    if strict:
+        check(spec.get("vllm") and not spec.get("native") and not spec.get("full_rollout"), "Strict manifest")
+    if spec.get("full_rollout") or strict:
         mode = spec.get("activation_offload", True)
         check(isinstance(mode, bool) and all(r.get("activation_offload", True) is mode for r in reports),
               "Activation offload mode differs from manifest")
@@ -219,7 +233,7 @@ def audit(folder, meta=None):
     else:
         check(all(r.get("engine") is None for r in reports), "Unexpected engine in shared HP run")
     first, second = [audit_step(folder, report, step, inputs=inputs, full=spec.get("full_rollout", False),
-                                prompt_format=spec.get("prompt_format"))
+                                prompt_format=spec.get("prompt_format"), strict=strict)
                      for step, report in enumerate(reports, 1)]
     check(first.isdisjoint(second), "Prompts repeated across updates")
     if inputs is not None:

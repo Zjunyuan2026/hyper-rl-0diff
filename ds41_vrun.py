@@ -171,10 +171,13 @@ if __name__ == "__main__":
     else:
         spec = json.loads(Path(sys.argv[1]).read_bytes())
         epoch = spec.get("gsm8k_epoch", False)
-        if epoch:
+        strict = spec.get("strict256", False)
+        if strict:
+            os.environ["TASK_QUEUE_ENABLE"] = "1"
+        if epoch or strict:
             configure_epoch_memory()
         if spec.get("native"):
             configure_native_opp(moe_graph=spec.get("moe_graph", False))
-        topology = initialize(epoch=epoch)
+        topology = initialize(epoch=epoch or strict)
         from ds41_vtrain import run
         run(Path(sys.argv[1]), *topology)
