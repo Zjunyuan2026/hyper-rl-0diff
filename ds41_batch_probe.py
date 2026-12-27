@@ -129,18 +129,37 @@ def _generate(engine, rows, prompts, seeds, count):
         rows.active = False
 
 
-def _check_attention(engine, rows, prompts, seeds, rank):
+def _checkpoints(lengths: list[int], count: int) -> set[int]:
+    """Include both sides of each cache page transition and the final decode position."""
+    points = {1, 2, count - 1}
+    for length in lengths:
+        for page in (128, 256, 384):
+            points.update((page - length, page + 1 - length))
+    return {p for p in points if 0 < p < count}
+
+
+def _check_attention(engine, rows, prompts, seeds, rank, count=4):
     from vllm_ascend.attention.dsa_v41 import AscendDSAV41Impl
 
     original = AscendDSAV41Impl._forward_attention
     scores = []
+    lengths = [len(p) for p in prompts]
+    points = _checkpoints(lengths, count)
+    checked = set()
 
     def compare(impl, attn, q, metadata, compressed_indices, *, source_cache=None):
         out = original(impl, attn, q, metadata, compressed_indices, source_cache=source_cache)
         if ".layers.2." not in impl.prefix or len(q) != 4:
             return out
+        step = rows.calls - 1
+        if step not in points:
+            return out
+        checked.add(step)
         ratio = impl.role.compress_ratio
-        for i, length in enumerate(metadata.swa.seq_lens[:4].tolist()):
+        current = metadata.swa.seq_lens[:4].tolist()
+        if sorted(current) != sorted(n + step for n in lengths):
+            raise RuntimeError(f"Wrong native sequence lengths at decode position {step}: {current}")
+        for i, length in enumerate(current):
             raw = _read_pages(attn.dsa_attn.swa_cache_layer.kv_cache[0], metadata.swa.block_table[i:i+1],
                               length, max(0, length - attn.window_size))
             cmp = _read_pages(attn.long_kv_cache.kv_cache[0], metadata.attention.block_table[i:i+1], length // ratio)
@@ -153,10 +172,10 @@ def _check_attention(engine, rows, prompts, seeds, rank):
         return out
 
     with patch.object(AscendDSAV41Impl, "_forward_attention", compare):
-        _generate(engine, rows, prompts, seeds, 4)
-    if len(scores) != 12 or not all(0.999 <= score <= 1.0001 for score in scores):
+        _generate(engine, rows, prompts, seeds, count)
+    if checked != points or len(scores) != len(points) * 4 or not all(0.999 <= s <= 1.0001 for s in scores):
         raise RuntimeError(f"Four-request CSA reference failed {scores}")
-    print(f"PASS BATCH native CSA rank={rank} min_cos={min(scores):.6f}", flush=True)
+    print(f"PASS BATCH native CSA rank={rank} checks={len(scores)} min_cos={min(scores):.6f}", flush=True)
 
 
 def _width(model, width):
@@ -169,7 +188,7 @@ def _width(model, width):
 
 
 @torch.no_grad()
-def _native(meta, rank, device):
+def _native(meta, rank, device, *, long_decode=False):
     actor = synthetic_actor(meta, device)
     torch.manual_seed(41)
     for name, param in actor.named_parameters():
@@ -184,6 +203,17 @@ def _native(meta, rank, device):
     engine = NativeEngine(meta, None, None, actor, rank, capacity=512, moe_graph=True, probe_rows=rows)
     prompts = [[0] + list(range(start, start + n - 1)) for start, n in zip((50, 350, 650, 950), (75, 127, 127, 233))]
     seeds = [82000 + rank + 256 * i for i in range(4)]
+    if long_decode:
+        print(f"BATCH long start rank={rank} lengths={[len(p) for p in prompts]}", flush=True)
+        _check_attention(engine, rows, prompts, seeds, rank, count=256)
+        stats = engine.graph_stats()
+        if stats["batch_replays"] != 255:
+            raise RuntimeError(f"Missing full-length replays {stats}")
+        engine.release()
+        torch.npu.synchronize()
+        print(f"PASS BATCH long rank={rank} tokens=1024 {stats} "
+              f"after_release_gib={torch.npu.memory_allocated()/2**30:.3f}", flush=True)
+        return
     durations = []
     for width in (4, 1):
         if width == 4:
@@ -283,10 +313,12 @@ def _main(meta):
     if int(os.environ["WORLD_SIZE"]) != 2:
         raise ValueError("The development probe requires exactly two ranks")
     rank, device, backends, world, singleton, _ = initialize()
-    _hp(rank, device, backends, world, singleton)
-    gc.collect()
-    torch.npu.empty_cache()
-    _native(meta, rank, device)
+    long_decode = "--long-decode" in sys.argv[2:]
+    if not long_decode:
+        _hp(rank, device, backends, world, singleton)
+        gc.collect()
+        torch.npu.empty_cache()
+    _native(meta, rank, device, long_decode=long_decode)
     dist.barrier(group=world)
     if not rank:
         print("PASS BATCH development checks", flush=True)

@@ -26,12 +26,18 @@ import numpy as np
 import torch
 
 from ds41_batch_plan import advantages, assignments, schedule
-from ds41_batch_probe import BatchRows, _actions
+from ds41_batch_probe import BatchRows, _actions, _checkpoints
 from ds41_native import Rows
 from ds41_update import ShardedAdam
 
 
 class TestBatch(unittest.TestCase):
+    def test_decode_page_boundaries(self):
+        lengths = [75, 127, 127, 233]
+        self.assertEqual(_checkpoints(lengths, 4), {1, 2, 3})
+        points = _checkpoints(lengths, 256)
+        self.assertEqual(points, {1, 2, 23, 24, 53, 54, 129, 130, 151, 152, 181, 182, 255})
+
     def test_all_rows_eight_times_and_no_mixed_groups(self):
         lengths = [233] * 160 + [128] * 6240
         steps = schedule(lengths)
