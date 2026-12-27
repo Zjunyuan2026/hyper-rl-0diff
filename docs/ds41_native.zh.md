@@ -24,6 +24,19 @@ DS41_PAGED_OPP=1 DS41_OFFLOAD_LAYERS=12 bash scripts/ds41_rollout.sh
 
 省略 `DS41_PAGED_OPP=1` 会继续使用旧训练包，该配置在 A3 上出现过原生解码偏差。新包仅用于显式选择的原生作业。`train --vllm` 的短回答 0diff 基线仍使用原包。
 
+### HP 激活搬运和分片 AdamW
+
+两个开关默认关闭，均只用于完整回答模式。每次运行都会执行两步更新和发布后复测。
+
+```bash
+DS41_PAGED_OPP=1 DS41_MOE_GRAPH=1 DS41_OFFLOAD_LAYERS=12 DS41_PINNED_SPILL=1 DS41_PIPELINE_ADAM=1 bash scripts/ds41_rollout.sh
+```
+
+- `DS41_PINNED_SPILL=1` 在当前 NPU 流上异步复制连续激活，反向前同步。每个 rank 按需分配并复用最多 4 GiB 锁页主机内存，每台上限 64 GiB。非连续、超过单块 64 MiB 或超出池容量的张量仍同步复制。锁页分配失败会终止任务。
+- `DS41_PIPELINE_ADAM=1` 用参数原始精度传回权重，梯度、主权重和两个矩仍为 FP32。全局梯度裁剪完成后，单个 CPU 线程预先处理下一桶，主线程按原顺序回传并聚合上一桶。保留逐桶主权重校验。
+
+`FLASH hp_profile` 和 `FLASH adam_profile` 以秒记录 256 个 rank 的最小值、中位数、P95、最大值和最大值所在 rank。每步的完整记录按 rank 顺序保存在 `hp_profile-版本.json` 和 `adam_profile-版本.json`。层计时包含主机提交与等待，最后未完成的 NPU 工作计入 `head_fence`。只打印耗时最长的层。激活保存耗时 `pack` 包含在前向内。优化器的 `reduce_d2h` 包括梯度打包、归约与传回，`max_bucket` 是其中最慢一桶。CPU 计算时间 `cpu_math` 可与回传和聚合 `gather_h2d` 重叠，主线程等待 CPU 的耗时看 `cpu_wait`。这些分项不能全部相加。
+
 ### 可选的单 token MoE 局部 ACL 图
 
 `DS41_MOE_GRAPH=1` 在原生 vLLM 解码器的 40 层中捕获共享专家和路由打分、TopK 及权重归一化。

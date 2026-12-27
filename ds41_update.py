@@ -14,8 +14,11 @@
 # ============================================================================
 """Sharded AdamW for two synchronous HP policy steps. All mutable parameters stay on their owners."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import math
 import os
+import time
 
 import torch
 import torch.distributed as dist
@@ -46,7 +49,7 @@ def buckets(model, limit=16 * 1024 * 1024):
             yield expert, batch
 
 
-def _reduce(batch, group, world):
+def _reduce(batch, group, world, *, compact=False):
     device = batch[0][1].device
     size = dist.get_world_size(group)
     rank = group.rank() if group is not None else dist.get_rank()
@@ -54,7 +57,7 @@ def _reduce(batch, group, world):
     # Align each collective shard for both BF16 and float32 transfers.
     width = math.ceil(n / (size * 16)) * 16
     send = torch.zeros(width * size, dtype=torch.float32, device=device)
-    local = torch.zeros(width, dtype=torch.float32, device=device)
+    local = torch.zeros(width, dtype=batch[0][1].dtype if compact else torch.float32, device=device)
     decay = torch.zeros(width, dtype=torch.bool)
     offset = 0
     for name, p, start, length in batch:
@@ -70,17 +73,46 @@ def _reduce(batch, group, world):
         if start + length == p.numel():
             p.grad = None
         offset += length
-    gradient = torch.empty_like(local)
+    gradient = send.new_empty(width)
     dist.reduce_scatter_tensor(gradient, send, group=group)
     # Expert dispatch already summed gradients from the source ranks within an EP group.
     gradient.div_(world)
     return local.cpu(), gradient.cpu(), decay
 
 
+@torch.no_grad()
+def _cpu_update(state, grad, decay, dtype, clip, lr, step, index):
+    """Consume a CPU gradient once, after the global clipping decision."""
+    started = time.monotonic()
+    master, first, second = state
+    if clip != 1.0:
+        grad.mul_(clip)
+    first.lerp_(grad, 0.1)
+    second.mul_(0.999).addcmul_(grad, grad, value=0.001)
+    denominator = second.sqrt().div_(math.sqrt(1.0 - 0.999 ** step)).add_(1e-8)
+    before = master.to(dtype, copy=True)
+    master.addcmul_(master, decay.float(), value=-lr * 0.01)
+    master.addcdiv_(first, denominator, value=-lr / (1.0 - 0.9 ** step))
+    after = master.to(dtype)
+    if not torch.isfinite(after).all():
+        raise RuntimeError(f"Nonfinite optimizer output in bucket {index}")
+    changed = ((before != after) & (grad != 0)).sum().item()
+    return after, changed, time.monotonic() - started
+
+
+def _gather(batch, shard, group):
+    merged = shard.new_empty(shard.numel() * dist.get_world_size(group))
+    dist.all_gather_into_tensor(merged, shard, group=group)
+    offset = 0
+    for _, target, start, length in batch:
+        target.view(-1)[start:start + length].copy_(merged[offset:offset + length])
+        offset += length
+
+
 class ShardedAdam:
     """FP32 master and moments on CPU. Each reduction shard is owned and updated exactly once."""
 
-    def __init__(self, model, replica_group, lr=1e-6, limit=16 * 1024 * 1024, *, world_group=None):
+    def __init__(self, model, replica_group, lr=1e-6, limit=16 * 1024 * 1024, *, world_group=None, pipeline=False):
         self.parts = list(buckets(model, limit))
         self.world = world_group if world_group is not None else dist.group.WORLD
         self.replica_group = replica_group
@@ -88,21 +120,33 @@ class ShardedAdam:
         self.state = {}
         self.version = 0
         self.device = next(model.parameters()).device
+        self.pipeline = pipeline
+        self.timing = {}
 
     @torch.no_grad()
     def step(self) -> dict:
+        """Reduce, clip, update and restore parameters in the original collective order."""
         world = dist.get_world_size(self.world)
         grads = []
         norms = [0.0, 0.0]
+        started = time.monotonic()
+        reduce_s = 0.0
+        slowest_s = 0.0
         for i, (expert, batch) in enumerate(self.parts):
             group = self.replica_group if expert else self.world
-            weights, grad, decay = _reduce(batch, group, world)
+            before = time.monotonic()
+            weights, grad, decay = _reduce(batch, group, world, compact=self.pipeline)
+            elapsed = time.monotonic() - before
+            reduce_s += elapsed
+            slowest_s = max(slowest_s, elapsed)
             if i not in self.state:
-                self.state[i] = (weights, torch.zeros_like(weights), torch.zeros_like(weights))
-            elif not torch.equal(weights, self.state[i][0].to(batch[0][1].dtype).float()):
+                master = weights.float()
+                self.state[i] = (master, torch.zeros_like(master), torch.zeros_like(master))
+            elif not torch.equal(weights, self.state[i][0].to(batch[0][1].dtype).to(weights.dtype)):
                 raise RuntimeError(f"Sharded master mismatch before update of bucket {i}")
             grads.append((grad, decay))
             norms[int(expert)] += grad.norm().item() ** 2
+        reduced = time.monotonic()
         total = torch.tensor(norms, dtype=torch.float32, device=self.device)
         dist.all_reduce(total, group=self.world)
         dense, routed = total.tolist()
@@ -112,34 +156,38 @@ class ShardedAdam:
         clip = min(1.0, 1.0 / (norm + 1e-6))
         step = self.version + 1
         changed = [0, 0]
-        for i, (expert, batch) in enumerate(self.parts):
-            group = self.replica_group if expert else self.world
-            p = batch[0][1]
-            master, first, second = self.state[i]
-            grad, decay = grads[i]
-            grad.mul_(clip)
-            first.lerp_(grad, 0.1)
-            second.mul_(0.999).addcmul_(grad, grad, value=0.001)
-            denominator = second.sqrt().div_(math.sqrt(1.0 - 0.999 ** step)).add_(1e-8)
-            before = master.to(p.dtype, copy=True)
-            master.addcmul_(master, decay.float(), value=-self.lr * 0.01)
-            master.addcdiv_(first, denominator, value=-self.lr / (1.0 - 0.9 ** step))
-            after = master.to(p.dtype)
-            if not torch.isfinite(after).all():
-                raise RuntimeError(f"Nonfinite optimizer output in bucket {i}")
-            changed[int(expert)] += ((before != after) & (grad != 0)).sum().item()
-            shard = after.to(self.device)
-            merged = shard.new_empty(shard.numel() * dist.get_world_size(group))
-            dist.all_gather_into_tensor(merged, shard, group=group)
-            offset = 0
-            for _, target, start, length in batch:
-                target.view(-1)[start:start + length].copy_(merged[offset:offset + length])
-                offset += length
+        clipped = time.monotonic()
+        cpu_s = wait_s = gather_s = 0.0
+
+        def arguments(index):
+            dtype = self.parts[index][1][0][1].dtype
+            return self.state[index], *grads[index], dtype, clip, self.lr, step, index
+
+        # Only CPU tensors reach the worker. Keep one bucket ahead and all HCCL work on the caller.
+        executor = ThreadPoolExecutor(max_workers=1) if self.pipeline else nullcontext()
+        with executor as pool:
+            pending = pool.submit(_cpu_update, *arguments(0)) if pool else None
+            for i, (expert, batch) in enumerate(self.parts):
+                before = time.monotonic()
+                after, count, elapsed = pending.result() if pending else _cpu_update(*arguments(i))
+                wait_s += time.monotonic() - before
+                cpu_s += elapsed
+                grads[i] = None
+                if pool and i + 1 < len(self.parts):
+                    pending = pool.submit(_cpu_update, *arguments(i + 1))
+                changed[int(expert)] += count
+                before = time.monotonic()
+                _gather(batch, after.to(self.device), self.replica_group if expert else self.world)
+                gather_s += time.monotonic() - before
+        gathered = time.monotonic()
         counts = torch.tensor(changed, dtype=torch.int64, device=self.device)
         dist.all_reduce(counts, group=self.world)
         if min(counts.tolist()) <= 0:
             raise RuntimeError("No active parameter changes in dense or expert storage")
         self.version = step
+        self.timing = dict(reduce_d2h=reduce_s, max_bucket=slowest_s, state_norm=reduced-started-reduce_s,
+                           clip_sync=clipped-reduced, cpu_math=cpu_s, cpu_wait=wait_s, gather_h2d=gather_s,
+                           count_sync=time.monotonic()-gathered)
         return dict(version=step, norm=norm, clip=clip, changed_dense=counts[0].item(),
                     changed_expert=counts[1].item())
 
@@ -159,7 +207,7 @@ def groups():
     return ep, replicas
 
 
-def probe(device):
+def probe(device, *, pipeline=False):
     """Compare two sharded AdamW updates with directly computed global gradients."""
     ep, replicas = groups()
     world = dist.get_world_size()
@@ -175,7 +223,7 @@ def probe(device):
     model.to(device=device, dtype=torch.bfloat16)
     reference = [p.detach().float().cpu().clone().requires_grad_() for p in model.parameters()]
     opt = torch.optim.AdamW(reference, lr=1e-4, foreach=False)
-    shard = ShardedAdam(model, replicas, lr=1e-4, limit=8192)
+    shard = ShardedAdam(model, replicas, lr=1e-4, limit=8192, pipeline=pipeline)
     for step in range(2):
         # After clipping, exact sign reversal nearly cancels momentum and rounds the dense BF16 update away.
         direction = 1 if not step else 0.5
@@ -198,6 +246,64 @@ def probe(device):
         print("PASS two sharded AdamW updates against PyTorch", flush=True)
 
 
+def _check_pinned(device):
+    from ds41_train import PinnedSpill, offload
+
+    pool = PinnedSpill(capacity=64 << 20)
+    model = torch.nn.ReLU()
+    for step in range(2):
+        pool.reset()
+        x = torch.linspace(-1, 1, 1024 * 1024).add_(step / 4).to(device).requires_grad_()
+        with offload(model, device, pool=pool):
+            result = model(x).square().sum()
+        torch.npu.synchronize()
+        result.backward()
+        torch.testing.assert_close(x.grad.cpu(), x.detach().cpu().relu() * 2, atol=0, rtol=0)
+        if not pool.bytes or not pool.slabs[0].is_pinned():
+            raise RuntimeError("No pinned activations transferred")
+    dist.barrier()
+    if not dist.get_rank():
+        print("PASS pinned activation gradients and slab reuse", flush=True)
+
+
+def _compare_buckets(device):
+    """Time full-size local optimizer buckets on two development ranks, excluding setup."""
+    if dist.get_world_size() != 2:
+        raise ValueError("The bucket comparison requires two ranks")
+    model = torch.nn.Module()
+    model.dense = torch.nn.Linear(4096, 8192, bias=False, device=device, dtype=torch.bfloat16)
+    model.mlp = torch.nn.Module()
+    model.mlp.experts = torch.nn.Linear(4096, 16384, bias=False, device=device, dtype=torch.bfloat16)
+    reference = []
+    for pipeline in (False, True):
+        with torch.no_grad():
+            for param in model.parameters():
+                param.fill_(0.005)
+        optimizer = ShardedAdam(model, dist.group.WORLD, lr=1e-4, pipeline=pipeline)
+        for step in range(3):
+            for param in model.parameters():
+                param.grad = torch.full_like(param, (dist.get_rank() + 1) / (step + 1))
+            torch.npu.synchronize()
+            dist.barrier()
+            start = time.monotonic()
+            report = optimizer.step()
+            torch.npu.synchronize()
+            elapsed = time.monotonic() - start
+            if not dist.get_rank():
+                print("AdamW buckets", pipeline, step + 1, round(elapsed, 4),
+                      {k: round(v, 4) for k, v in optimizer.timing.items()}, flush=True)
+            if pipeline:
+                expected, weights = reference[step]
+                if report != expected or any(not torch.equal(p.detach().cpu(), w)
+                                             for p, w in zip(model.parameters(), weights)):
+                    raise RuntimeError("Pipelined parameter or update mismatch")
+            else:
+                reference.append((report, [p.detach().cpu() for p in model.parameters()]))
+    dist.barrier()
+    if not dist.get_rank():
+        print("PASS serial and pipelined bucket updates", flush=True)
+
+
 if __name__ == "__main__":
     import torch_npu  # noqa: F401
 
@@ -205,6 +311,10 @@ if __name__ == "__main__":
     torch.npu.set_device(target)
     dist.init_process_group("hccl")
     try:
-        probe(target)
+        if os.environ.get("DS41_PINNED_SPILL") == "1":
+            _check_pinned(target)
+        probe(target, pipeline=os.environ.get("DS41_PIPELINE_ADAM") == "1")
+        if os.environ.get("DS41_COMPARE_BUCKETS") == "1":
+            _compare_buckets(target)
     finally:
         dist.destroy_process_group()

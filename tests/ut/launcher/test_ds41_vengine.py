@@ -13,6 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Publication lifecycle checks with a small in-process inference replica."""
+import copy
 import os
 import sys
 from types import SimpleNamespace
@@ -22,10 +23,43 @@ from unittest.mock import Mock, patch
 import torch
 
 import ds41_vengine as engine
+from ds41_update import ShardedAdam
 from ds41_vrun import _init_local_group
 
 
 class TestRollout(unittest.TestCase):
+    def test_pipelined_shards_match_serial_and_reject_stale_weight(self):
+        actor = torch.nn.Module()
+        actor.dense = torch.nn.Linear(32, 16)
+        actor.mlp = torch.nn.Module()
+        actor.mlp.experts = torch.nn.Linear(32, 16, bias=False).bfloat16()
+        actors = [actor, copy.deepcopy(actor)]
+        world = Mock()
+        world.rank.return_value = 0
+        optimizers = [ShardedAdam(m, world, world_group=world, limit=101, pipeline=bool(i), lr=0.01)
+                      for i, m in enumerate(actors)]
+
+        def transfer(out, shard, group):
+            self.assertIs(group, world)
+            out.copy_(shard)
+
+        with patch("ds41_update.dist.get_world_size", return_value=1), patch("ds41_update.dist.all_reduce"), \
+                patch("ds41_update.dist.reduce_scatter_tensor", transfer), \
+                patch("ds41_update.dist.all_gather_into_tensor", transfer):
+            for scale in (0.002, 1.0):
+                for m in actors:
+                    for p in m.parameters():
+                        p.grad = torch.full_like(p, scale)
+                self.assertEqual(optimizers[0].step(), optimizers[1].step())
+                for left, right in zip(*[m.parameters() for m in actors]):
+                    torch.testing.assert_close(left, right, atol=0, rtol=0)
+                for key, entries in optimizers[0].state.items():
+                    for left, right in zip(entries, optimizers[1].state[key]):
+                        torch.testing.assert_close(left, right, atol=0, rtol=0)
+            actors[1].mlp.experts.weight.detach().add_(1.0)
+            with self.assertRaisesRegex(RuntimeError, "master mismatch"):
+                optimizers[1].step()
+
     def test_activation_storage(self):
         with patch.dict(sys.modules, ds41_hp_probe=Mock()):
             import ds41_vtrain
@@ -39,7 +73,32 @@ class TestRollout(unittest.TestCase):
             torch.testing.assert_close(actor.weight.grad, torch.ones_like(actor.weight))
             with ds41_vtrain.activation_context(actor, device, 40) as stats:
                 spill.return_value.__enter__.assert_called_once()
-            spill.assert_called_once_with(actor, device, stats=stats)
+            spill.assert_called_once_with(actor, device, stats=stats, pool=None)
+
+    def test_spill_bound_and_reuse(self):
+        with patch.dict(sys.modules, ds41_hp_probe=Mock()):
+            from ds41_train import PinnedSpill
+
+        pool = PinnedSpill(1024, 512)
+        pool.slabs = [torch.empty(512, dtype=torch.uint8) for _ in range(2)]
+        x = torch.arange(128, dtype=torch.float32)
+        a = pool.save(x)
+        b = pool.save(x + 1)
+        c = pool.save(x + 2)
+        self.assertEqual(pool.bytes, 1024)
+        for i, tensor in enumerate((a, b, c)):
+            torch.testing.assert_close(tensor, x + i)
+        pool.reset()
+        self.assertEqual(pool.save(x.half()).data_ptr(), a.data_ptr())
+        pool.save(x.view(16, 8).T)
+        self.assertEqual(pool.bytes, 256)
+
+    def test_profile(self):
+        with patch.dict(sys.modules, ds41_hp_probe=Mock()):
+            from ds41_vtrain import _summarize
+
+        rows = [{"time": i} for i in range(100, 0, -1)]
+        self.assertEqual(_summarize(rows)["time"], [1, 50, 95, 100, 0])
 
     def test_selective_activation_storage(self):
         with patch.dict(sys.modules, ds41_hp_probe=Mock()):

@@ -28,6 +28,16 @@ meta=${META:-results/flash-meta-KyPa0O}
 zone=${ZONE:-production}
 minutes=${MINUTES:-55}
 train_flags=()
+case "${DS41_PINNED_SPILL-0}" in
+    0) ;;
+    1) train_flags+=(--pinned-spill) ;;
+    *) echo 'DS41_PINNED_SPILL must be 0 or 1' >&2; exit 2 ;;
+esac
+case "${DS41_PIPELINE_ADAM-0}" in
+    0) ;;
+    1) train_flags+=(--pipeline-adam) ;;
+    *) echo 'DS41_PIPELINE_ADAM must be 0 or 1' >&2; exit 2 ;;
+esac
 graph_flags=()
 case "${DS41_MOE_GRAPH-0}" in
     0) ;;

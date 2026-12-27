@@ -13,7 +13,7 @@
 # limitations under the License.
 # ============================================================================
 """Full Flash training with standalone vLLM sampling and explicit shard updates."""
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 import gc
 import json
 import random
@@ -23,7 +23,7 @@ import torch
 import torch.distributed as dist
 
 from ds41_storage import load
-from ds41_train import LIMIT as LONG_LIMIT, WIDTH as LONG_WIDTH, dataset, offload
+from ds41_train import LIMIT as LONG_LIMIT, WIDTH as LONG_WIDTH, PinnedSpill, dataset, offload
 from ds41_update import ShardedAdam
 from ds41_vengine import Engine
 from hyper_rl.algorithm.reward import extract_answer
@@ -33,13 +33,15 @@ LIMIT = 12
 
 
 @contextmanager
-def activation_context(actor, device, count):
+def activation_context(actor, device, count, pool=None):
     """Spill saved tensors inside the first decoder layers, or the entire original pass at 40."""
     stats = {"bytes": 0}
     if count == 0:
         yield stats
         return
-    spill = offload(actor, device, stats=stats)
+    if pool is not None:
+        pool.reset()
+    spill = offload(actor, device, stats=stats, pool=pool)
     if count == 40:
         with spill:
             yield stats
@@ -65,6 +67,45 @@ def activation_context(actor, device, count):
         yield stats
         if len(visited) != count or not stats["bytes"]:
             raise RuntimeError(f"Selective offload missed decoder activations: {len(visited)}/{count} layers")
+
+
+def _summarize(rows):
+    summary = {}
+    for name in rows[0]:
+        values = [row[name] for row in rows]
+        ordered = sorted(values)
+        summary[name] = [round(ordered[i], 4) for i in (0, (len(rows)-1)//2, (95*len(rows)-1)//100, -1)]
+        summary[name].append(values.index(ordered[-1]))
+    return summary
+
+
+def _profile(values, device, world, output, version, phase, status):
+    names = sorted(values)
+    local = torch.tensor([values[key] for key in names], dtype=torch.float32, device=device)
+    gathered = local.new_empty(world.size() * len(names))
+    dist.all_gather_into_tensor(gathered, local, group=world)
+    if world.rank() == 0:
+        rows = [dict(zip(names, row)) for row in gathered.view(world.size(), -1).tolist()]
+        (output / f"{phase}-{version}.json").write_text(json.dumps(rows, allow_nan=False))
+        summary = _summarize(rows)
+        layers = [key for key in names if key.startswith("layer_")]
+        if layers:
+            slowest = max(layers, key=lambda key: summary[key][3])
+            summary = {k: v for k, v in summary.items() if k not in layers or k == slowest}
+        status(phase, version=version, columns="min,p50,p95,max,slow_rank", **summary)
+
+
+@contextmanager
+def _layer_clock(actor, times):
+    """Measure host progress, including waits already present in each EP layer."""
+    with ExitStack() as handles:
+        def mark(_layer, _args, _output):
+            times.append(time.monotonic())
+
+        for layer in actor.model.layers:
+            handles.callback(layer.register_forward_hook(mark).remove)
+        times.append(time.monotonic())
+        yield
 
 
 def short_data(meta):
@@ -112,11 +153,16 @@ def run(path, rank, device, expected, world, ep, pair):
     spec = json.loads(path.read_bytes())
     native = spec.get("native", False)
     full = spec.get("full_rollout", False)
+    pinned = spec.get("pinned_spill", False)
+    pipeline = spec.get("pipeline_adam", False)
     moe_graph = spec.get("moe_graph", False)
     if not isinstance(moe_graph, bool) or (moe_graph and not full):
         raise ValueError("MoE decode graphs require full native rollouts")
     activation_offload = spec.get("activation_offload", True)
     offload_layers = spec.get("offload_layers", 40 if activation_offload else 0)
+    if (not isinstance(pinned, bool) or not isinstance(pipeline, bool)
+            or ((pinned or pipeline) and not full) or (pinned and not offload_layers)):
+        raise ValueError("Invalid native training performance settings")
     if (type(offload_layers) is not int or not 0 <= offload_layers <= 40
             or activation_offload is not (offload_layers > 0) or (not full and offload_layers != 40)):
         raise ValueError("Invalid activation offload settings for this rollout")
@@ -131,10 +177,13 @@ def run(path, rank, device, expected, world, ep, pair):
     model_args = (Path(spec["model"]), meta, Path(spec["stage"]), ep, device, expected)
     status("loading", world=256, ep=128, engine=backend)
     actor = load(*model_args)
-    opt = ShardedAdam(actor, pair, world_group=world)
+    opt = ShardedAdam(actor, pair, world_group=world, pipeline=pipeline)
+    pool = PinnedSpill() if pinned else None
     trials = 8 if full else 4
     if full:
         status("offload", activation=activation_offload, layers=offload_layers, optimizer="cpu")
+        status("performance", pinned_spill=pinned, pipeline_adam=pipeline, threads=torch.get_num_threads(),
+               buckets=len(opt.parts))
         if spec.get("prompt_format") != "miles_chat":
             raise RuntimeError("Expected a Miles chat run manifest")
         tok, entries = dataset(meta, count=trials * 32, chat=True)
@@ -227,17 +276,25 @@ def run(path, rank, device, expected, world, ep, pair):
         actor.train()
         if trace is not None:
             trace.attach(actor, native=False)
-        with activation_context(actor, device, offload_layers) as spill:
+        with activation_context(actor, device, offload_layers, pool) as spill:
             begin = len(prompt) - 1
-            logits = actor(input_ids=tokens.to(device), use_cache=False,
-                           logits_to_keep=slice(begin, begin + n)).logits[0].float()
+            times = []
+            clock = _layer_clock(actor, times) if full else nullcontext()
+            with clock:
+                logits = actor(input_ids=tokens.to(device), use_cache=False,
+                               logits_to_keep=slice(begin, begin + n)).logits[0].float()
+            if full:
+                torch.npu.synchronize()
+                actor_done = time.monotonic()
             if trace is not None:
                 trace.finish(n)
+            trace_done = time.monotonic()
             scores = logits.log_softmax(-1).gather(1, torch.tensor(ids, device=device)[:, None]).flatten().cpu()
             mismatch = scores.detach().view(torch.int32) != saved.view(torch.int32)
             if not native and mismatch.any():
                 pos = int(mismatch.nonzero()[0])
                 print(f"DIFF rank={rank} i={pos} sampled={saved[pos]} hp={scores[pos].item()}", flush=True)
+            scores_done = time.monotonic()
             total, diff, bad = reduce([n, int(mismatch.sum()), int((~torch.isfinite(scores.detach() + saved)).sum())])
             status("drift" if native else "0diff", version=version, tokens=total, bitdiff=diff, nonfinite=bad)
             if bad or (diff and not native) or not scores.requires_grad:
@@ -248,8 +305,12 @@ def run(path, rank, device, expected, world, ep, pair):
                 raise RuntimeError("Invalid importance ratio")
             loss = -torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.2) * advantage).sum() * (256 / total)
             if full:
+                if pinned and offload_layers == 40:
+                    # Full-pass hooks can also pack logits after the actor fence.
+                    torch.npu.synchronize()
                 status("hp_forward", version=version, allocated_gib=torch.npu.memory_allocated() / 2**30,
-                       reserved_gib=torch.npu.memory_reserved() / 2**30, offloaded_gib=spill["bytes"] / 2**30)
+                       reserved_gib=torch.npu.memory_reserved() / 2**30, offloaded_gib=spill["bytes"] / 2**30,
+                       pinned_gib=pool.bytes / 2**30 if pinned else 0)
                 forward_done = time.monotonic()
             loss.backward()
         if full:
@@ -258,6 +319,12 @@ def run(path, rank, device, expected, world, ep, pair):
             peak = torch.tensor([torch.npu.max_memory_allocated()], device=device, dtype=torch.int64)
             dist.all_reduce(peak, op=dist.ReduceOp.MAX, group=world)
             max_peak_gib = peak.item() / 2**30
+            metrics = dict(actor=actor_done-released, pack=spill.get("pack_s", 0.0),
+                           head_fence=actor_done-times[-1], trace=trace_done-actor_done,
+                           scores=scores_done-trace_done, loss_sync=forward_done-scores_done,
+                           backward=gradients_ready-forward_done, peak_sync=time.monotonic()-gradients_ready)
+            layers = {f"layer_{i}": b-a for i, (a, b) in enumerate(zip(times, times[1:]))}
+            _profile({**metrics, **layers}, device, world, output, version+1, "hp_profile", status)
         record = dict(row=row, tokens=prompt + ids, prompt_length=len(prompt), version=version,
                       sampled=saved.tolist(), rescored=scores.detach().tolist(), reward=reward,
                       advantage=advantage, engine=backend, seed=seed)
@@ -272,10 +339,15 @@ def run(path, rank, device, expected, world, ep, pair):
         status("optimizer", version=version, peak_gib=torch.npu.max_memory_allocated() / 2**30)
         backward_done = time.monotonic()
         report = opt.step()
+        optimizer_done = time.monotonic()
         gc.collect()
         torch.npu.empty_cache()
         dist.barrier(group=world)
         updated = time.monotonic()
+        if full:
+            _profile(dict(opt.timing, cleanup_sync=updated-optimizer_done), device, world, output,
+                     opt.version, "adam_profile", status)
+            publish_start = time.monotonic()
         count = engine.publish(actor, opt.version)
         dist.barrier(group=world)
         published = time.monotonic()
@@ -306,12 +378,14 @@ def run(path, rank, device, expected, world, ep, pair):
             report.update(rollout_s=generated-started, release_rescore_backward_s=backward_done-generated,
                           optimizer_s=updated-backward_done, publish_check_s=checked-updated)
             if full:
-                report.update(activation_offload=activation_offload, offload_layers=offload_layers)
+                report.update(activation_offload=activation_offload, offload_layers=offload_layers,
+                              pinned_spill=pinned, pipeline_adam=pipeline)
                 if moe_graph:
                     report["moe_graph"] = True
                 status("timing", version=opt.version, release_s=released-generated,
                        forward_loss_s=forward_done-released, backward_s=gradients_ready-forward_done,
-                       record_cleanup_s=backward_done-gradients_ready, publish_s=published-updated,
+                       record_cleanup_s=backward_done-gradients_ready, publish_s=published-publish_start,
+                       profile_s=publish_start-updated,
                        post_check_s=checked-published, max_peak_gib=max_peak_gib)
         reports.append(report)
         status("step_complete", **report)

@@ -125,15 +125,52 @@ def train_forward(model, tokens, length, count, device):
     return logits.log_softmax(-1).gather(1, selected).flatten()
 
 
-def offload(model, device, *, stats=None):
+class PinnedSpill:
+    """Reuse bounded host slabs across fully synchronized, non-overlapping training steps."""
+
+    def __init__(self, capacity: int = 4 << 30, block: int = 64 << 20):
+        if block <= 0 or capacity < block or capacity % block or block % 512:
+            raise ValueError("Invalid pinned slab size or capacity")
+        self.block = block
+        self.capacity = capacity
+        self.slabs = []
+        self.reset()
+
+    def reset(self) -> None:
+        """Start a new forward only after all prior backward copies have completed."""
+        self.index = 0
+        self.used = 0
+        self.bytes = 0
+
+    def save(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Queue contiguous copies on the producer stream, keeping overflow on the blocking path."""
+        size = tensor.numel() * tensor.element_size()
+        if not tensor.is_contiguous() or size > self.block:
+            return tensor.cpu()
+        if self.used + size > self.block:
+            self.index += 1
+            self.used = 0
+        if self.index >= self.capacity // self.block:
+            return tensor.cpu()
+        if self.index == len(self.slabs):
+            self.slabs.append(torch.empty(self.block, dtype=torch.uint8, device="cpu", pin_memory=True))
+        chunk = self.slabs[self.index][self.used:self.used + size]
+        self.used += (size + 511) // 512 * 512
+        self.bytes += size
+        return chunk.view(tensor.dtype).view(tensor.shape).copy_(tensor, non_blocking=True)
+
+
+def offload(model, device, *, stats=None, pool=None):
     """Keep model storage resident and spill large saved activations during the training pass."""
     resident = {p.untyped_storage().data_ptr() for p in model.parameters()}
 
     def pack(x):
         if x.device.type != device.type or x.numel() < 65536 or x.untyped_storage().data_ptr() in resident:
             return False, x.detach()
-        saved = x.detach().cpu()
+        started = time.monotonic()
+        saved = x.detach().cpu() if pool is None else pool.save(x.detach())
         if stats is not None:
+            stats["pack_s"] = stats.get("pack_s", 0.0) + time.monotonic() - started
             stats["bytes"] += saved.numel() * saved.element_size()
         return True, saved
 

@@ -320,6 +320,8 @@ def main():
     parser.add_argument("--native", action="store_true", help="Native Ascend V4.1 forward, measure logprob drift")
     parser.add_argument("--paged-opp", action="store_true", help="Use the private combined train-paged OPP")
     parser.add_argument("--moe-graph", action="store_true", help="Capture shared MLP and router for native decode")
+    parser.add_argument("--pinned-spill", action="store_true", help="Use bounded pinned host slabs for HP activations")
+    parser.add_argument("--pipeline-adam", action="store_true", help="Overlap CPU AdamW with weight all-gather")
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--no-activation-offload", dest="offload_layers", action="store_const", const=0,
                          help="Keep HP saved activations on the NPU during full native rollouts")
@@ -340,6 +342,10 @@ def main():
         parser.error("--full-rollout requires --native")
     if args.moe_graph and not args.full_rollout:
         parser.error("--moe-graph requires --full-rollout")
+    if (args.pinned_spill or args.pipeline_adam) and not args.full_rollout:
+        parser.error("Pinned spill and pipelined AdamW require --full-rollout")
+    if args.pinned_spill and args.offload_layers == 0:
+        parser.error("--pinned-spill requires activation offload")
     if args.offload_layers is not None and (not args.full_rollout or not 0 <= args.offload_layers <= 40):
         parser.error("Activation offload settings require --full-rollout and a layer count in [0, 40]")
     if args.paged_opp and not args.native:
@@ -383,6 +389,7 @@ def main():
                 config["moe_graph"] = True
                 print("Native ACL graph: single-token shared MLP and router", flush=True)
             config.update(full_rollout=True, prompt_format="miles_chat",
+                          pinned_spill=args.pinned_spill, pipeline_adam=args.pipeline_adam,
                           activation_offload=layers > 0, offload_layers=layers)
             print(f"HP activation offload={layers}/40 layers, AdamW on CPU", flush=True)
         mode = "256-token rollouts" if args.full_rollout else "short-answer rollouts"
