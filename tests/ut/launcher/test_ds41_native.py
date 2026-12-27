@@ -27,7 +27,7 @@ from unittest.mock import Mock, call, patch
 
 import torch
 
-from ds41_experts import compact_route, route
+from ds41_experts import _device_order, compact_route, route
 from ds41_native import DecodeGraph, LayerTrace, LocalExperts, Rows, _causal_indices, _read_pages, _separate_pages
 from ds41_native import _check_continuous, _device_rows, _single_query, check_attention_branches
 from ds41_native import _validate_decode, native_config, preserve_cache_pages
@@ -36,6 +36,12 @@ from ds41_vrun import configure_native_opp
 
 
 class TestCompactEP(unittest.TestCase):
+    def test_hot_owner_stable_order(self):
+        keys = torch.arange(128 * 384 + 384, dtype=torch.int32).mul_(131).remainder_(384)
+        order, inverse = _device_order(keys, 384)
+        self.assertTrue(torch.equal(order, keys.argsort(stable=True)))
+        self.assertTrue(torch.equal(order[inverse], torch.arange(len(keys))))
+
     def test_asymmetric_exchange_and_gradients(self):
         # Four sources, one idle owner, unequal local sequence lengths and repeated destinations.
         peers, local = 4, 3

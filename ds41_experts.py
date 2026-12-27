@@ -94,10 +94,19 @@ def route(values: torch.Tensor, ids: torch.Tensor, local: int, group, compute) -
 def _device_order(keys, groups):
     # Encode the original row as a tie-breaker even on unstable device sort implementations.
     n = keys.numel()
-    if not n or n * groups > 2**24:
+    radix = 2**24 // max(n, 1)
+    if not n or groups > radix * radix:
         raise ValueError("Expert routing key exceeds the exact device sort range")
     positions = torch.arange(n, dtype=torch.int32, device=keys.device)
-    order = torch.sort(keys.int() * n + positions).indices
+    keys = keys.int()
+    if groups <= radix:
+        order = torch.sort(keys * n + positions).indices
+    else:
+        # A hot owner can receive over 43k rows at EP128. Sort low then high digits
+        # without exceeding exact integer precision on either pass.
+        low = torch.sort(keys.remainder(radix) * n + positions).indices
+        high = keys.index_select(0, low).div(radix, rounding_mode="floor")
+        order = low.index_select(0, torch.sort(high * n + positions).indices)
     return order, torch.sort(order.int()).indices
 
 

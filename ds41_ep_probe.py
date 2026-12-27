@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 
-from ds41_experts import compact_route, route
+from ds41_experts import _device_order, compact_route, route
 from ds41_hp_probe import start
 from ds41_model import skeleton
 from ds41_native import LocalExperts
@@ -38,6 +38,12 @@ def _check(device, meta):
     rank, peers = group.rank(), group.size()
     if peers < 2:
         raise ValueError("Need two or more development Dies")
+    keys = torch.arange(128 * 384 + 384, dtype=torch.int32).mul_(131).remainder_(384)
+    order, undo = _device_order(keys.to(device), 384)
+    _equal("hot owner", order.cpu(), keys.argsort(stable=True))
+    _equal("inverse", order.index_select(0, undo).cpu(), torch.arange(len(keys)))
+    if not rank:
+        print("PASS EP128 hot owner device sort", flush=True)
     expert = skeleton(meta, meta / "engram_released.json").model.layers[0].mlp.experts
     rng = torch.Generator().manual_seed(41 + rank)
 
