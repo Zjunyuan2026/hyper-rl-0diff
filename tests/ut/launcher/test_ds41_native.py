@@ -31,11 +31,36 @@ from ds41_experts import _device_order, compact_route, route
 from ds41_native import DecodeGraph, LayerTrace, LocalExperts, Rows, _causal_indices, _read_pages, _separate_pages
 from ds41_native import _check_continuous, _device_rows, _single_query, check_attention_branches
 from ds41_native import _validate_decode, native_config, preserve_cache_pages
-from ds41_native import release_weights, transfer
+from ds41_native import _finish_warmup, release_weights, transfer
 from ds41_vrun import configure_native_opp
 
 
 class TestCompactEP(unittest.TestCase):
+    def test_profile_chunks_removed_before_variable_prefill(self):
+        with torch.device("meta"):
+            layers = torch.nn.ModuleList([
+                LocalExperts(object(), compact_ep=True, num_experts=384, top_k=6, scoring_func="sqrtsoftplus",
+                             shared_experts=torch.nn.Identity(), gate=None, hash_indices_table=None,
+                             swiglu_limit=10, routed_scaling_factor=1.5) for _ in range(40)])
+        for layer in layers:
+            layer.chunk_warmup = True
+        sizes = []
+
+        def dispatch(x, ids, local, group, compute, native):
+            sizes.append(len(x))
+            self.assertTrue(native)
+            return x[:, None].expand(-1, ids.shape[1], -1)
+
+        x = torch.arange(1024).float()[:, None]
+        layers[0].project = lambda h, r: (h, h.long(), torch.ones_like(h))
+        with patch("ds41_experts.compact_route", side_effect=dispatch):
+            result = layers[0](x, x)
+            self.assertEqual(sizes, [128]*8)
+            self.assertEqual(_finish_warmup(layers), 40)
+            self.assertFalse(any(layer.chunk_warmup for layer in layers))
+            self.assertTrue(torch.equal(layers[0](x[:553], x[:553]), result[:553]))
+            self.assertEqual(sizes, [128]*8 + [553])
+
     def test_hot_owner_stable_order(self):
         keys = torch.arange(128 * 384 + 384, dtype=torch.int32).mul_(131).remainder_(384)
         order, inverse = _device_order(keys, 384)

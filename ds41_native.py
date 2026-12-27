@@ -103,6 +103,7 @@ class LocalExperts(nn.Module):
         self.refs = (options["gate"], options["shared_experts"])
         self.decode_graph = None
         self.decode_rows = 1
+        self.chunk_warmup = False
         self.gate_up_proj = nn.Parameter(torch.empty(3, 4608, 5120, dtype=torch.bfloat16), requires_grad=False)
         self.down_proj = nn.Parameter(torch.empty(3, 5120, 2304, dtype=torch.bfloat16), requires_grad=False)
 
@@ -134,11 +135,31 @@ class LocalExperts(nn.Module):
             return self.refs[1](hidden_states)
         else:
             shared_out, ids, w = self.project(hidden_states, router_logits)
-        if self.compact_ep:
+        if self.chunk_warmup and hidden_states.size(0) > 128:
+            y = _warmup_slots(hidden_states, ids, self.group, self.compute)
+        elif self.compact_ep:
             y = compact_route(hidden_states, ids, 3, self.group, self.compute, native=True)
         else:
             y = route(hidden_states, ids, 3, self.group, self.compute)
         return (shared_out.float() + self.scale * (y.float() * w[..., None]).sum(1)).to(hidden_states.dtype)
+
+
+def _warmup_slots(hidden, ids, group, compute):
+    """Bound incoming EP traffic for identical dummy tokens on all peers during engine startup."""
+    from ds41_experts import compact_route
+
+    return torch.cat([compact_route(x, indices, 3, group, compute, native=True)
+                      for x, indices in zip(hidden.split(128), ids.split(128), strict=True)])
+
+
+def _finish_warmup(model):
+    # Real prefill lengths differ across ranks. They must all issue exactly one exchange per layer.
+    layers = [m for m in model.modules() if isinstance(m, LocalExperts)]
+    if len(layers) != 40 or not all(m.chunk_warmup for m in layers):
+        raise RuntimeError("Expected 40 warmup-only EP adapters")
+    for layer in layers:
+        layer.chunk_warmup = False
+    return len(layers)
 
 
 def _enable_graphs(model):
@@ -421,6 +442,7 @@ def install(meta, stage, group, actor, *, progress=False, full=False, trace=None
         for module in model.modules():
             if isinstance(module, LocalExperts):
                 module.decode_rows = getattr(rows, "width", 1)
+                module.chunk_warmup = module.decode_rows == 4 and group is not None and compact_ep
         if trace is not None:
             trace.attach(model, native=True)
         transfer(model, actor, 0)
@@ -477,6 +499,11 @@ class NativeEngine(Engine):
                        additional_config={"weight_nz_mode": 0},
                        gpu_memory_utilization=0.48, kv_cache_memory_bytes=cache_mib * 1024**2,
                        async_scheduling=False, seed=4800 + rank, logprobs_mode="raw_logprobs")
+        if batch == 4 and group is not None and actor.model.layers[0].mlp.experts.compact_ep:
+            if self.llm.apply_model(_finish_warmup) != [40]:
+                raise RuntimeError("Failed to restore single-exchange routing before rollout")
+            if rank == 0:
+                print("FLASH batch4_warmup chunks=128 layers=40 runtime_chunking=off", flush=True)
         name = self.llm.apply_model(lambda m: type(m).__name__)
         if name != [cls.__name__]:
             raise RuntimeError(f"Wrong native implementation {name}")

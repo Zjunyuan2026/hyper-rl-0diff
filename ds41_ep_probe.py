@@ -25,7 +25,7 @@ import torch.distributed as dist
 from ds41_experts import _device_order, compact_route, route
 from ds41_hp_probe import start
 from ds41_model import skeleton
-from ds41_native import LocalExperts
+from ds41_native import LocalExperts, _warmup_slots
 
 
 def _equal(label, actual, expected):
@@ -102,6 +102,14 @@ def _check(device, meta):
                   flush=True)
 
     with torch.no_grad():
+        # Match the four-request startup profile with the same hot owners on both development ranks.
+        hot = tensor(1024, 5120)
+        indices = torch.tensor([[0, 1, 2, 3, 4, 5]], device=device).repeat(1024, 1)
+        expected = compact_route(hot, indices, 3, group, native, native=True)
+        _equal("warmup slots", _warmup_slots(hot, indices, group, native), expected)
+        del hot, indices, expected
+        if not rank:
+            print("PASS EP warmup 1024 rows in eight chunks", flush=True)
         x = tensor(1, 5120)
         ids = torch.tensor([[5, 1, 3, 4, 2, 0]], device=device)
         _equal("decode", compact_route(x, ids, 3, group, native, native=True), route(x, ids, 3, group, native))
