@@ -43,8 +43,8 @@ def start():
     return device, expected
 
 
-def run(device, backends):
-    """Compare a changed causal suffix and verify gradients across the full EP group."""
+def fixture(device: torch.device, backends: dict, group, *, compact: bool = False) -> torch.nn.Module:
+    """Materialize a four-layer HP fixture with experts partitioned over the supplied group."""
     from tests.support.deepseek_v41 import fused_recipe
     from hyper_parallel.models.deepseek_v41.configuration_deepseek_v41 import build_config
     from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import model_factory
@@ -57,8 +57,7 @@ def run(device, backends):
                                 v41_index_source_layer_ids=[2, 3])
         cfg = build_config(recipe["config"], recipe["engram_assets_path"])
         model = model_factory(dict(use_mega_gate=True, use_mega_mhc=True, use_mega_moe=False))(cfg).bfloat16()
-    group = dist.group.WORLD
-    rank, size = dist.get_rank(), dist.get_world_size()
+    rank, size = group.rank(), group.size()
     original = []
     for layer in model.model.layers:
         experts = layer.mlp.experts
@@ -66,12 +65,19 @@ def run(device, backends):
             param = getattr(experts, name)
             original.append(param.detach().chunk(size, dim=0)[rank].clone())
             setattr(experts, name, torch.nn.Parameter(torch.empty_like(param, device="meta")))
-    shard_experts(model, group)
+    shard_experts(model, group, compact_ep=compact)
     for layer in model.model.layers:
         for name in ("gate_up_proj", "down_proj"):
             setattr(layer.mlp.experts, name, torch.nn.Parameter(original.pop(0)))
     model.to(device)
     guard_backends(model, backends, device)
+    return model
+
+
+def run(device, backends):
+    """Compare a changed causal suffix and verify gradients across the full EP group."""
+    model = fixture(device, backends, dist.group.WORLD)
+    rank, size = dist.get_rank(), dist.get_world_size()
     torch.manual_seed(711 + rank)
     tokens = torch.randint(3, 64, (1, 384), dtype=torch.long, device="cpu")
     tokens[:, 127:] = 0

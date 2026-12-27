@@ -2,6 +2,20 @@
 
 使用原生 vLLM-Ascend 文本解码器做两次 GRPO 更新。完整回答入口和短回答入口共用 Miles 权重、元数据、训练算子包和 16 机模板。若要严格检查逐位一致性，另见 [HP 前向的 0diff 基线](ds41_16n_0diff.zh.md)。
 
+## 在开发 Pod 验证四请求并发
+
+在独立工作目录执行以下命令。仅使用两颗开发 Die，不会提交 AscendJob。
+
+```bash
+export PROJECT_ROOT="$PWD" DS41_PAGED_OPP=1 TASK_QUEUE_ENABLE=1
+source scripts/ds41_hp_env.sh
+timeout -k 5s 300s torchrun --standalone --nproc-per-node=2 ds41_batch_probe.py /repo/results/flash-meta-KyPa0O
+```
+
+HP 小模型用 EP2 跑四次反向。按八条合成回答的有效 token 总数归一化，每次把梯度归约至 CPU 分片，最后只裁剪和更新一次。独立参考路径先在设备上累加 FP32 梯度，再归约并核对全局范数及各分片的一阶、二阶矩。
+
+原生解码用 40 层合成权重，按调度器的请求顺序分别维护历史。检查等长提示、跨页边界、生成 token 对应的 LogP、第二层压缩注意力和 40 层局部图回放。预热后对比四请求并发与逐条串行的用时，每种方式共生成 64 个 token。探针使用空 Engram 表和共享专家，不含完整 EP128 路由。速度比只适用于该开发环境，不能直接用于估计真实训练总时长。
+
 ## 一条命令运行完整回答
 
 在已经准备好 Miles、GSM8K、元数据和作业模板的管理机上，从仓库根目录执行。先按下文验证独立的 `train_smla_paged` 包。以下训练命令申请 16 台 A3，训练和推理共用 256 个 Die。运行期间保持终端开启，并保持工作树不变。

@@ -37,7 +37,7 @@ from ds41_vengine import Engine
 
 
 class DecodeGraph:
-    """Single-token shared expert and gate, scoped to one layer and one weight version."""
+    """Fixed-size shared expert and gate, scoped to one layer and one weight version."""
 
     def __init__(self, stream, pool, verify=False):
         self.stream = stream
@@ -102,6 +102,7 @@ class LocalExperts(nn.Module):
         # Avoid registering the native gate and shared MLP twice.
         self.refs = (options["gate"], options["shared_experts"])
         self.decode_graph = None
+        self.decode_rows = 1
         self.gate_up_proj = nn.Parameter(torch.empty(3, 4608, 5120, dtype=torch.bfloat16), requires_grad=False)
         self.down_proj = nn.Parameter(torch.empty(3, 5120, 2304, dtype=torch.bfloat16), requires_grad=False)
 
@@ -125,7 +126,7 @@ class LocalExperts(nn.Module):
     def forward(self, hidden_states, router_logits, input_ids=None):
         from ds41_experts import compact_route, route
 
-        if self.decode_graph is not None and hidden_states.size(0) == 1:
+        if self.decode_graph is not None and hidden_states.size(0) == self.decode_rows:
             shared_out, ids, w = self.decode_graph.run(self.project, hidden_states, router_logits)
             if self.group is None:
                 return shared_out.clone()
@@ -145,7 +146,7 @@ def _enable_graphs(model):
     if len(layers) != 40 or any(m.decode_graph is not None for m in layers):
         raise RuntimeError("Expected 40 native MoE layers without active graphs")
     stream = torch.npu.Stream()
-    # Layers capture and replay in decoder order, with no concurrent requests.
+    # Layers capture and replay in decoder order, with one synchronous batch at a time.
     # One pool avoids a separate expandable address reservation for every layer.
     pool = torch.npu.graph_pool_handle()
     for layer in layers:
@@ -181,8 +182,6 @@ class Rows:
             self.table[layer] = (primes, offsets, mult, reader)
 
     def prepare(self, input_ids, positions, *args, **kwargs):
-        import numpy as np
-
         n = input_ids.numel()
         device = input_ids.device
         start = int(positions.flatten()[0])
@@ -190,8 +189,18 @@ class Rows:
             self.ids = []
         tokens = self.ids[:start] + input_ids.flatten().tolist()
         self.ids = tokens
+        return self._lookup(self._history(tokens, n), device)
+
+    def _history(self, tokens, n):
+        import numpy as np
+
         recent = self.mapping[[self.pad] * 3 + tokens[-n-3:]]
-        history = np.stack([recent[-n-k:len(recent)-k] for k in range(4)], -1)
+        return np.stack([recent[-n-k:len(recent)-k] for k in range(4)], -1)
+
+    def _lookup(self, history, device):
+        import numpy as np
+
+        n = len(history)
         result = {}
         for layer, (primes, offsets, mult, reader) in self.table.items():
             if reader is None:
@@ -201,6 +210,7 @@ class Rows:
                 rows = (hashes % primes + offsets).reshape(n, 24)
                 result[layer] = reader(torch.from_numpy(rows)).reshape(n, 6144).to(device)
         return result, torch.ones(n, device=device, dtype=torch.bool)
+
 
 def sources(actor: nn.Module) -> dict:
     """Map dense projections and merge shared MLP gate/up for TP1."""
@@ -368,7 +378,7 @@ class LayerTrace:
         self.prefix = 0
 
 
-def install(meta, stage, group, actor, *, progress=False, full=False, trace=None):
+def install(meta, stage, group, actor, *, progress=False, full=False, trace=None, rows=None):
     """Use the vendor decoder and attention unchanged, with shard-aware loading and lookup."""
     from vllm import ModelRegistry
     from vllm.plugins import load_general_plugins
@@ -379,7 +389,8 @@ def install(meta, stage, group, actor, *, progress=False, full=False, trace=None
         from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
         preserve_cache_pages(AscendDSAV41MetadataBuilder, log=progress)
 
-    rows = Rows(meta, stage)
+    if rows is None:
+        rows = Rows(meta, stage)
     compact_ep = actor.model.layers[0].mlp.experts.compact_ep
     native.FusedMoEFactory = lambda **options: LocalExperts(group, compact_ep=compact_ep, **options)
     # Suppress private multi-hundred-GiB table allocation. The gate remains a native AscendEngram.
@@ -407,6 +418,9 @@ def install(meta, stage, group, actor, *, progress=False, full=False, trace=None
             for i in (1, 14):
                 model.model.layers[i].engram = native.AscendEngram(model.config, None, f"model.layers.{i}.engram")
         model.model.register_forward_pre_hook(with_rows, with_kwargs=True)
+        for module in model.modules():
+            if isinstance(module, LocalExperts):
+                module.decode_rows = getattr(rows, "width", 1)
         if trace is not None:
             trace.attach(model, native=True)
         transfer(model, actor, 0)
@@ -431,7 +445,7 @@ def native_config(flat: dict) -> dict:
 
 
 class NativeEngine(Engine):
-    def __init__(self, meta, stage, group, actor, rank, *, capacity=256, moe_graph=False):
+    def __init__(self, meta, stage, group, actor, rank, *, capacity=256, moe_graph=False, probe_rows=None):
         from safetensors.torch import save_file
         from vllm import LLM
         from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
@@ -445,16 +459,20 @@ class NativeEngine(Engine):
         for name in ("tokenizer.json", "tokenizer_config.json"):
             (folder / name).symlink_to((meta / name).resolve())
         save_file({"manifest": torch.tensor([0])}, str(folder / "model.safetensors"), metadata={"format": "pt"})
-        self.trace = LayerTrace() if capacity > 256 and (rank == 0 or stage is None) else None
+        batch = 1 if probe_rows is None else probe_rows.width
+        if probe_rows is not None and (stage is not None or group is not None or batch != 4 or capacity != 512):
+            raise ValueError("Four-request scheduling is restricted to the development probe")
+        self.trace = LayerTrace() if batch == 1 and capacity > 256 and (rank == 0 or stage is None) else None
         cls = install(meta, stage, group, actor, progress=self.trace is not None, full=capacity > 256,
-                      trace=self.trace)
+                      trace=self.trace, rows=probe_rows)
+        cache_mib = 640 if batch == 4 else (160 if stage is None and capacity > 256 else 512)
         self.llm = LLM(model=str(folder), tokenizer=str(folder), skip_tokenizer_init=False,
                        dtype="bfloat16", enforce_eager=True, language_model_only=True,
-                       max_model_len=capacity, tensor_parallel_size=1, max_num_seqs=1, block_size=128,
-                       max_num_batched_tokens=capacity, enable_prefix_caching=False, enable_chunked_prefill=False,
+                       max_model_len=capacity, tensor_parallel_size=1, max_num_seqs=batch, block_size=128,
+                       max_num_batched_tokens=capacity if batch == 1 else 1024,
+                       enable_prefix_caching=False, enable_chunked_prefill=False,
                        additional_config={"weight_nz_mode": 0},
-                       gpu_memory_utilization=0.48, kv_cache_memory_bytes=(160 if stage is None and capacity > 256
-                                                                         else 512) * 1024**2,
+                       gpu_memory_utilization=0.48, kv_cache_memory_bytes=cache_mib * 1024**2,
                        async_scheduling=False, seed=4800 + rank, logprobs_mode="raw_logprobs")
         name = self.llm.apply_model(lambda m: type(m).__name__)
         if name != [cls.__name__]:
@@ -747,6 +765,26 @@ def check_attention_branches(meta: Path, device: torch.device, rank: int) -> Non
         print(f"PASS native KV visibility rank={rank} heads={heads} ratio={ratio}", flush=True)
 
 
+def synthetic_actor(meta: Path, device: torch.device) -> nn.Module:
+    """Allocate one synthetic EP128 shard for native decoder development probes."""
+    from ds41_model import skeleton
+    from ds41_experts import shard_experts
+
+    class TestGroup:
+        def size(self):
+            return 128
+
+    from unittest.mock import patch
+    actor = skeleton(meta, meta / "engram_released.json")
+    for layer in actor.model.layers:
+        if hasattr(layer, "engram"):
+            del layer.engram.embed
+    with patch("torch.distributed.get_world_size", return_value=128):
+        shard_experts(actor, TestGroup())
+    actor.to_empty(device=device)
+    return actor
+
+
 def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=False, validate=False,
           moe_graph=False) -> None:
     """Exercise native layout on a single Die. Synthetic values never enter the real job."""
@@ -767,21 +805,7 @@ def probe(meta: Path, pages=False, attention=False, compare_opp=False, branches=
                 print(f"PASS HP attention gradient rank={rank} heads={heads} ratio={ratio}", flush=True)
         if not validate:
             return
-    from ds41_model import skeleton
-    from ds41_experts import shard_experts
-
-    class TestGroup:
-        def size(self):
-            return 128
-
-    from unittest.mock import patch
-    actor = skeleton(meta, meta / "engram_released.json")
-    for layer in actor.model.layers:
-        if hasattr(layer, "engram"):
-            del layer.engram.embed
-    with patch("torch.distributed.get_world_size", return_value=128):
-        shard_experts(actor, TestGroup())
-    actor.to_empty(device=device)
+    actor = synthetic_actor(meta, device)
     with torch.no_grad():
         torch.manual_seed(41)
         for p in actor.parameters():

@@ -49,7 +49,7 @@ def buckets(model, limit=16 * 1024 * 1024):
             yield expert, batch
 
 
-def _reduce(batch, group, world, *, compact=False):
+def _reduce(batch, group, world, *, compact=False, weights=True):
     device = batch[0][1].device
     size = dist.get_world_size(group)
     rank = group.rank() if group is not None else dist.get_rank()
@@ -57,7 +57,8 @@ def _reduce(batch, group, world, *, compact=False):
     # Align each collective shard for both BF16 and float32 transfers.
     width = math.ceil(n / (size * 16)) * 16
     send = torch.zeros(width * size, dtype=torch.float32, device=device)
-    local = torch.zeros(width, dtype=batch[0][1].dtype if compact else torch.float32, device=device)
+    dtype = batch[0][1].dtype if compact else torch.float32
+    local = torch.zeros(width, dtype=dtype, device=device) if weights else None
     decay = torch.zeros(width, dtype=torch.bool)
     offset = 0
     for name, p, start, length in batch:
@@ -68,7 +69,8 @@ def _reduce(batch, group, world, *, compact=False):
         if lo < hi:
             target = slice(lo - rank * width, hi - rank * width)
             begin = start + lo - offset
-            local[target].copy_(p.view(-1)[begin:begin + hi - lo])
+            if local is not None:
+                local[target].copy_(p.view(-1)[begin:begin + hi - lo])
             decay[target] = p.grad is not None and p.ndim > 1 and not name.endswith(".bias")
         if start + length == p.numel():
             p.grad = None
@@ -77,7 +79,7 @@ def _reduce(batch, group, world, *, compact=False):
     dist.reduce_scatter_tensor(gradient, send, group=group)
     # Expert dispatch already summed gradients from the source ranks within an EP group.
     gradient.div_(world)
-    return local.cpu(), gradient.cpu(), decay
+    return local.cpu() if local is not None else None, gradient.cpu(), decay
 
 
 @torch.no_grad()
@@ -122,10 +124,29 @@ class ShardedAdam:
         self.device = next(model.parameters()).device
         self.pipeline = pipeline
         self.timing = {}
+        self._pending = []
+        self._microbatches = 0
 
     @torch.no_grad()
-    def step(self) -> dict:
+    def accumulate(self) -> None:
+        """Free device gradients after adding one globally normalized microbatch to CPU shards."""
+        world = dist.get_world_size(self.world)
+        for i, (expert, batch) in enumerate(self.parts):
+            group = self.replica_group if expert else self.world
+            _, grad, decay = _reduce(batch, group, world, weights=False)
+            if self._microbatches:
+                previous, mask = self._pending[i]
+                previous.add_(grad)
+                mask.logical_or_(decay)
+            else:
+                self._pending.append((grad, decay))
+        self._microbatches += 1
+
+    @torch.no_grad()
+    def step(self, *, microbatches: int = 1) -> dict:
         """Reduce, clip, update and restore parameters in the original collective order."""
+        if self._microbatches + 1 != microbatches:
+            raise RuntimeError("Incomplete gradient accumulation before final backward update")
         world = dist.get_world_size(self.world)
         grads = []
         norms = [0.0, 0.0]
@@ -136,6 +157,11 @@ class ShardedAdam:
             group = self.replica_group if expert else self.world
             before = time.monotonic()
             weights, grad, decay = _reduce(batch, group, world, compact=self.pipeline)
+            if self._microbatches:
+                previous, mask = self._pending[i]
+                grad.add_(previous)
+                decay.logical_or_(mask)
+                self._pending[i] = None
             elapsed = time.monotonic() - before
             reduce_s += elapsed
             slowest_s = max(slowest_s, elapsed)
@@ -146,6 +172,8 @@ class ShardedAdam:
                 raise RuntimeError(f"Sharded master mismatch before update of bucket {i}")
             grads.append((grad, decay))
             norms[int(expert)] += grad.norm().item() ** 2
+        self._pending.clear()
+        self._microbatches = 0
         reduced = time.monotonic()
         total = torch.tensor(norms, dtype=torch.float32, device=self.device)
         dist.all_reduce(total, group=self.world)
