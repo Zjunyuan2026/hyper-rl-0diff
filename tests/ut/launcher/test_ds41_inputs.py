@@ -119,6 +119,22 @@ class TestInputs(unittest.TestCase):
             template.write_text(json.dumps(_template(root)), encoding="utf-8")
             args = ["launcher", "train-check", "--model", str(model), "--data", str(data), "--meta", str(root),
                     "--template", str(template), "--native", "--full-rollout"]
+            batch = ["--batch4-trial", "--paged-opp", "--moe-graph", "--offload-layers", "12",
+                     "--compact-ep", "--pinned-spill"]
+            with patch.object(launcher, "ROOT", root), patch.object(sys, "argv", args + batch), \
+                    patch.object(ds41_preflight, "checkpoint"), patch.object(ds41_preflight, "parquet"), \
+                    patch.object(launcher, "prepare_training", return_value={}), \
+                    patch.object(launcher, "check_paged_package"), patch.object(launcher, "kube") as kube:
+                launcher.main()
+            kube.assert_called_once()
+            self.assertEqual(kube.call_args.args[:3], ("test", "create", "--dry-run=server"))
+            folder = Path(kube.call_args.args[-1]).parent
+            self.assertTrue(json.loads((folder / "probe.json").read_bytes())["batch4_trial"])
+            for module in ("ds41_entry", "ds41_batch_step", "ds41_batch_trial", "ds41_vrun", "ds41_update"):
+                self.assertTrue((folder / (module + ".py")).stat().st_size)
+            for flags in (batch[:-1], batch + ["--pipeline-adam"]):
+                with patch.object(sys, "argv", args + flags), patch("sys.stderr"), self.assertRaises(SystemExit):
+                    launcher.main()
             for flags, layers in (([], 40), (["--no-activation-offload"], 0), (["--offload-layers", "0"], 0),
                                   (["--offload-layers", "12", "--moe-graph", "--pipeline-adam", "--pinned-spill"], 12),
                                   (["--offload-layers", "40", "--compact-ep"], 40)):

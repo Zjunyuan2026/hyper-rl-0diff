@@ -29,11 +29,47 @@ from ds41_batch_plan import advantages, assignments, schedule
 from ds41_batch_native import BatchRows, _actions
 from ds41_batch_probe import _checkpoints
 from ds41_batch_step import score_batch, train_four
+from ds41_batch_trial import _audit, estimate, trial_indices
 from ds41_native import Rows
 from ds41_update import ShardedAdam
 
 
 class TestBatch(unittest.TestCase):
+    def test_trial_replays_all_rewards_and_tracks_versions(self):
+        lengths = [120]*6240 + [180]*159 + [233]
+        plan = schedule(lengths)
+        indices = trial_indices(plan, lengths)
+        self.assertIn(6399, sum(plan[indices[2]], []))
+        dataset = (SimpleNamespace(decode=lambda ids, **kw: f"#### {ids[0]}"), None, ["3"]*6400)
+        reports = []
+        version = 0
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            for i, index in enumerate(indices):
+                mixed = i != 1
+                for rank in range(256):
+                    reward = rank % 2 if mixed else 1
+                    items = [dict(row=r, seed=seed, ids=[reward+2, 1], sampled=[-1., -1.], rescored=[-1., -1.],
+                                  reward=reward, response=f"#### {reward+2}", version=version,
+                                  advantage=(reward-.5)/((2/7)**.5+1e-6) if mixed else 0.)
+                             for r, seed in assignments(plan[index], index, rank)]
+                    path = output / f"batch-{index+1}-rank-{rank}.json"
+                    path.write_text(json.dumps(items))
+                version += int(mixed)
+                widths = [512 if max(lengths[r] for r in lane) > 128 else 384 for lane in plan[index]]
+                reports.append(dict(batch=index+1, updated=mixed, version=version, mixed_groups=128*int(mixed),
+                                    correct=512 if mixed else 1024, tokens=2048, responses=1024, widths=widths,
+                                    norm=float(mixed), changed_dense=int(mixed), changed_expert=int(mixed),
+                                    batch_s=[700, 400, 400+50*widths.count(512)][i]))
+            _audit(output, plan, indices, dataset, reports)
+            times = estimate(reports, 900+sum(r["batch_s"] for r in reports))
+            self.assertEqual(times["extra_long_lane_s"], 50)
+            self.assertEqual(times["margin_s"], 25200-(900+700+49*400+250))
+            items[1]["reward"] = 0
+            path.write_text(json.dumps(items))
+            with self.assertRaisesRegex(ValueError, "Invalid action"):
+                _audit(output, plan, indices, dataset, reports)
+
     def test_uniform_easy_hard_and_truncated_groups(self):
         records = torch.empty(256, 4, 3, dtype=torch.int32)
         for rank in range(256):

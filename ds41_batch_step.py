@@ -69,7 +69,7 @@ def backward_action(actor, prompt: list, sample: dict, width: int, scale: float,
 
 
 def train_four(actor, optimizer, samples: list, prompts: list, widths: list, total: int, mixed: int,
-               *, context=None, synchronize=None) -> dict:
+               *, context=None, synchronize=None, status=None) -> dict:
     """Run all four backwards, including uniform-reward groups, then make one global update decision."""
     if len(samples) != 4 or len(widths) != 4 or total <= 0 or mixed < 0:
         raise ValueError("Invalid global batch")
@@ -88,6 +88,9 @@ def train_four(actor, optimizer, samples: list, prompts: list, widths: list, tot
             start = time.monotonic()
             optimizer.accumulate()
             reductions.append(time.monotonic() - start)
+        if status:
+            status("batch4_hp", lane=lane+1, width=width, hp_s=elapsed[-1],
+                   accumulate_s=reductions[-1] if lane < 3 else None)
     start = time.monotonic()
     report = optimizer.step(microbatches=4, zero_advantage=mixed == 0)
     if synchronize:
@@ -97,7 +100,7 @@ def train_four(actor, optimizer, samples: list, prompts: list, widths: list, tot
     return report
 
 
-def validate_step(actor, engine, rows, optimizer, pool, dataset, step: list, index: int) -> tuple:
+def validate_step(actor, engine, rows, optimizer, pool, dataset, step: list, index: int, *, status=None) -> tuple:
     """Validate one scheduled EP128 batch. The caller owns scheduling and persistence of returned records."""
     from ds41_vtrain import activation_context
     from hyper_rl.algorithm.reward import extract_answer
@@ -125,6 +128,9 @@ def validate_step(actor, engine, rows, optimizer, pool, dataset, step: list, ind
     for sample, value in zip(samples, values[world.rank()].tolist(), strict=True):
         sample.update(advantage=value, version=version)
     generated = time.monotonic()
+    if status:
+        status("batch4_rewards", correct=int(records[:, :, 1].sum()), mixed=mixed,
+               tokens=total, rollout_s=generated-started)
     engine.release()
     dist.barrier(group=world)
 
@@ -132,13 +138,15 @@ def validate_step(actor, engine, rows, optimizer, pool, dataset, step: list, ind
         return activation_context(actor, optimizer.device, 12 if width == 384 else 40, pool)
 
     report = train_four(actor, optimizer, samples, prompts, widths, total, mixed,
-                        context=context, synchronize=torch.npu.synchronize)
+                        context=context, synchronize=torch.npu.synchronize, status=status)
     report.update(batch=index+1, correct=int(records[:, :, 1].sum()), rollout_s=generated-started, widths=widths)
+    publish_start = time.monotonic()
     if report["updated"]:
         engine.publish(actor, report["version"])
     else:
         engine.restore_unchanged(actor)
     dist.barrier(group=world)
+    report["publish_sync_s"] = time.monotonic() - publish_start
     report["elapsed_s"] = time.monotonic() - started
     for sample in samples:
         sample["sampled"] = sample["sampled"].tolist()

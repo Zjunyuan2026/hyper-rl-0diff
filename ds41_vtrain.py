@@ -190,6 +190,9 @@ def run(path, rank, device, expected, world, ep, pair):
                buckets=len(opt.parts))
         if spec.get("prompt_format") != "miles_chat":
             raise RuntimeError("Expected a Miles chat run manifest")
+        if spec.get("batch4_trial"):
+            from ds41_batch_trial import trial
+            return trial(spec, output, actor, opt, pool, ep, status)
         tok, entries = dataset(meta, count=trials * 32, chat=True)
         status("prompt", mode="miles_chat", suffix=entries[0][1][-2:])
     else:

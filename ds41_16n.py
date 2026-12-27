@@ -224,7 +224,13 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
         if (directory / "pass").exists():
             if training:
                 reports = json.loads((directory / "steps.json").read_bytes())
-                native = json.loads((directory / "probe.json").read_bytes()).get("native", False)
+                spec = json.loads((directory / "probe.json").read_bytes())
+                native = spec.get("native", False)
+                if spec.get("batch4_trial"):
+                    from ds41_batch_trial import validate_reports
+                    validate_reports(reports)
+                    print("PASS three four-request batches on 16 nodes / 256 ranks", flush=True)
+                    return
                 if ([r["version"] for r in reports] != [1, 2] or
                         not all(r["tokens"] > 0 and r["norm"] > 0 and (
                             r.get("engine") == "native" and r["tensors_per_rank"] == 964 and
@@ -323,6 +329,7 @@ def main():
     parser.add_argument("--pinned-spill", action="store_true", help="Use bounded pinned host slabs for HP activations")
     parser.add_argument("--pipeline-adam", action="store_true", help="Overlap CPU AdamW with weight all-gather")
     parser.add_argument("--compact-ep", action="store_true", help="Device routing with local expert padding only")
+    parser.add_argument("--batch4-trial", action="store_true", help="Run exactly three four-request data batches")
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--no-activation-offload", dest="offload_layers", action="store_const", const=0,
                          help="Keep HP saved activations on the NPU during full native rollouts")
@@ -337,6 +344,10 @@ def main():
     parser.add_argument("--data", type=Path, help="Mount the GSM8K Parquet directory for input checks")
     args = parser.parse_args()
     training = args.action in ("train", "train-check")
+    if args.batch4_trial and not (args.native and args.full_rollout and args.offload_layers == 12
+                                  and args.moe_graph and args.compact_ep and args.paged_opp
+                                  and args.pinned_spill and not args.pipeline_adam):
+        parser.error("Four-request trial requires the validated native EP128 configuration")
     if args.native and (not training or args.vllm):
         parser.error("--native requires train or train-check and excludes --vllm")
     if args.full_rollout and not args.native:
@@ -390,16 +401,24 @@ def main():
             layers = 40 if args.offload_layers is None else args.offload_layers
             if args.moe_graph:
                 config["moe_graph"] = True
-                print("Native ACL graph: single-token shared MLP and router", flush=True)
+                print("Native ACL graph: shared MLP and router", flush=True)
             config.update(full_rollout=True, prompt_format="miles_chat",
                           compact_ep=args.compact_ep,
                           pinned_spill=args.pinned_spill, pipeline_adam=args.pipeline_adam,
                           activation_offload=layers > 0, offload_layers=layers)
             print(f"HP activation offload={layers}/40 layers, AdamW on CPU", flush=True)
         mode = "256-token rollouts" if args.full_rollout else "short-answer rollouts"
-        print(f"Native Ascend V4.1 TP1 with EP128 adapter, two updates, {mode}", flush=True)
+        if args.batch4_trial:
+            config["batch4_trial"] = True
+            print("Native TP1 EP128, three batches, four requests per Die, 12/40 or 40/40 offload", flush=True)
+        else:
+            print(f"Native Ascend V4.1 TP1 with EP128 adapter, two updates, {mode}", flush=True)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    if training:
+    if args.batch4_trial:
+        # Keep all actor and engine modules together, ahead of the mounted main checkout on sys.path.
+        for source in Path(__file__).resolve().parent.glob("ds41_*.py"):
+            (directory / source.name).write_bytes(source.read_bytes())
+    elif training:
         (directory / "ds41_entry.py").write_bytes((ROOT / "ds41_entry.py").read_bytes())
     for filename, data in {"start.sh": BOOT, "ds41_probe.py": SMOKE, "probe.json": json.dumps(config),
                            "job.json": json.dumps(job, indent=2)}.items():
@@ -413,7 +432,8 @@ def main():
             engine = "HP + independent vLLM" if args.vllm else "shared HP"
             if args.native:
                 engine = "HP + native vLLM-Ascend"
-            print(f"Two GRPO updates, 256 ranks, {engine}")
+            label = "Three GRPO batches" if args.batch4_trial else "Two GRPO updates"
+            print(f"{label}, 256 ranks, {engine}")
         else:
             print("Master + 15 workers. HCCL check only.")
     if args.action == "render":
@@ -437,4 +457,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--batch4-trial" in sys.argv and ROOT != Path.cwd().resolve():
+        if ROOT.parent != Path.cwd().resolve() / "results":
+            sys.exit("Run the batch trial from the checkout with the branch unpacked under results")
+        ROOT = Path.cwd().resolve()
     main()
