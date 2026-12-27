@@ -56,6 +56,7 @@ def backward_action(actor, prompt: list, sample: dict, width: int, scale: float,
     start = len(prompt) - 1
     tokens = torch.full((1, width), 2, dtype=torch.long)
     tokens[0, :len(prompt)+n] = torch.tensor(prompt + ids)
+    begin = time.monotonic()
     logits = actor(input_ids=tokens.to(device), use_cache=False, logits_to_keep=slice(start, start+n)).logits[0]
     selected = tokens[0, len(prompt):len(prompt)+n, None].to(device)
     scores = logits.float().log_softmax(-1).gather(1, selected).flatten().cpu()
@@ -64,6 +65,7 @@ def backward_action(actor, prompt: list, sample: dict, width: int, scale: float,
         raise RuntimeError("Invalid policy scores or importance ratios")
     advantage = sample["advantage"]
     loss = -torch.minimum(ratio * advantage, ratio.clamp(.8, 1.2) * advantage).sum() * scale
+    sample["forward_loss_s"] = time.monotonic() - begin
     loss.backward()
     return scores.detach()
 
@@ -78,12 +80,15 @@ def train_four(actor, optimizer, samples: list, prompts: list, widths: list, tot
     elapsed, reductions = [], []
     for lane, (sample, width) in enumerate(zip(samples, widths, strict=True)):
         start = time.monotonic()
-        with context(width) if context else nullcontext():
+        with context(width) if context else nullcontext() as spill:
             scores = backward_action(actor, prompts[sample["row"]], sample, width, scale, optimizer.device)
         if synchronize:
             synchronize()
         sample["rescored"] = scores
         elapsed.append(time.monotonic() - start)
+        if spill is not None:
+            sample["spill_bytes"] = spill.get("bytes", 0)
+            sample["pack_s"] = spill.get("pack_s", 0.)
         if lane < 3:
             start = time.monotonic()
             optimizer.accumulate()
@@ -95,7 +100,11 @@ def train_four(actor, optimizer, samples: list, prompts: list, widths: list, tot
     report = optimizer.step(microbatches=4, zero_advantage=mixed == 0)
     if synchronize:
         synchronize()
-    report.update(hp_s=elapsed, accumulate_s=reductions, optimizer_s=time.monotonic()-start,
+    forward_s = sum(s["forward_loss_s"] for s in samples)
+    report.update(hp_s=elapsed, forward_loss_s=forward_s, backward_sync_s=sum(elapsed)-forward_s,
+                  offload_gib=sum(s.get("spill_bytes", 0) for s in samples)/2**30,
+                  pack_s=sum(s.get("pack_s", 0.) for s in samples),
+                  accumulate_s=reductions, optimizer_s=time.monotonic()-start,
                   mixed_groups=mixed, updated=mixed > 0, tokens=total)
     return report
 
@@ -139,7 +148,8 @@ def validate_step(actor, engine, rows, optimizer, pool, dataset, step: list, ind
 
     report = train_four(actor, optimizer, samples, prompts, widths, total, mixed,
                         context=context, synchronize=torch.npu.synchronize, status=status)
-    report.update(batch=index+1, correct=int(records[:, :, 1].sum()), rollout_s=generated-started, widths=widths)
+    report.update(batch=index+1, correct=int(records[:, :, 1].sum()), rollout_s=generated-started, widths=widths,
+                  prompt_tokens=sum(len(prompts[r]) for lane in step for r in lane)*8)
     publish_start = time.monotonic()
     if report["updated"]:
         engine.publish(actor, report["version"])

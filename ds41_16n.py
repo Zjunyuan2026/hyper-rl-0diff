@@ -207,7 +207,7 @@ def _read_node_logs(directory: Path, offsets: dict) -> None:
                 if "NPUWorkspaceAllocator tried to allocate" in line:
                     sys.exit(f"Workspace allocation failed in {log}: {line.strip()[:900]}")
                 if log.name == "node0.log" and ("FLASH " in line or "Error:" in line):
-                    print(line.rstrip()[:900], flush=True)
+                    print(line.rstrip()[:4096 if "FLASH batch4_complete" in line else 900], flush=True)
                 if ("torch.distributed.elastic.multiprocessing.errors.ChildFailedError:" in line or
                         "OutOfMemoryError:" in line or "RuntimeError: NPU out of memory" in line or
                         ("torch.distributed.DistNetworkError:" in line and "EADDRINUSE" in line)):
@@ -218,6 +218,7 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
     """Wait for all rank markers or a bounded failure."""
     end = time.monotonic() + seconds
     offsets = {}
+    poll_failures = 0
     while time.monotonic() < end:
         if training:
             _read_node_logs(directory, offsets)
@@ -228,8 +229,14 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
                 native = spec.get("native", False)
                 if spec.get("batch4_trial"):
                     from ds41_batch_trial import validate_reports
-                    validate_reports(reports)
-                    print("PASS three four-request batches on 16 nodes / 256 ranks", flush=True)
+                    epoch = spec.get("gsm8k_epoch", False)
+                    validate_reports(reports, epoch=epoch)
+                    if epoch:
+                        evaluations = json.loads((directory / "evaluation.json").read_bytes())
+                        if ([r["batch"] for r in evaluations] != list(range(0, 51, 10))
+                                or any(r["questions"] != 500 for r in evaluations)):
+                            sys.exit("Incomplete held-out evaluations")
+                    print(f"PASS {len(reports)} four-request batches on 16 nodes / 256 ranks", flush=True)
                     return
                 if ([r["version"] for r in reports] != [1, 2] or
                         not all(r["tokens"] > 0 and r["norm"] > 0 and (
@@ -242,7 +249,16 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
             return
         if any(directory.glob("failed-*")):
             sys.exit(f"Pod failure. See {directory}")
-        pods = json.loads(kube(namespace, "get", "pods", "-l", "ds41-probe=" + name, "-o", "json"))["items"]
+        try:
+            pods = json.loads(kube(namespace, "get", "pods", "-l", "ds41-probe=" + name, "-o", "json"))["items"]
+        except (subprocess.SubprocessError, json.JSONDecodeError) as exc:
+            poll_failures += 1
+            if not training or poll_failures >= 4:
+                raise
+            print(f"Pod status temporarily unavailable ({poll_failures}/4): {exc}", flush=True)
+            time.sleep(10)
+            continue
+        poll_failures = 0
         states = [pod["status"]["phase"] for pod in pods]
         print("Running", states.count("Running"), "Pending", states.count("Pending"),
               "Staged", len(list(directory.glob("staged-*"))), flush=True)
@@ -329,7 +345,8 @@ def main():
     parser.add_argument("--pinned-spill", action="store_true", help="Use bounded pinned host slabs for HP activations")
     parser.add_argument("--pipeline-adam", action="store_true", help="Overlap CPU AdamW with weight all-gather")
     parser.add_argument("--compact-ep", action="store_true", help="Device routing with local expert padding only")
-    parser.add_argument("--batch4-trial", action="store_true", help="Run exactly three four-request data batches")
+    parser.add_argument("--batch4-trial", action="store_true", help="Run four-request batches (three by default)")
+    parser.add_argument("--gsm8k-epoch", action="store_true", help="Explicitly extend the four-request run to 50 batches")
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--no-activation-offload", dest="offload_layers", action="store_const", const=0,
                          help="Keep HP saved activations on the NPU during full native rollouts")
@@ -344,6 +361,8 @@ def main():
     parser.add_argument("--data", type=Path, help="Mount the GSM8K Parquet directory for input checks")
     args = parser.parse_args()
     training = args.action in ("train", "train-check")
+    if args.gsm8k_epoch and not args.batch4_trial:
+        parser.error("--gsm8k-epoch requires --batch4-trial")
     if args.batch4_trial and not (args.native and args.full_rollout and args.offload_layers == 12
                                   and args.moe_graph and args.compact_ep and args.paged_opp
                                   and args.pinned_spill and not args.pipeline_adam):
@@ -371,8 +390,9 @@ def main():
             parser.error(str(error))
     if args.vllm and not training:
         parser.error("--vllm requires train or train-check")
-    if training and (not args.model or not args.meta or not 5 <= args.minutes <= 110):
-        parser.error("Supply --model --data --meta and a training duration of 5 to 110 minutes")
+    maximum = 540 if args.gsm8k_epoch else 110
+    if training and (not args.model or not args.meta or not 5 <= args.minutes <= maximum):
+        parser.error(f"Supply --model --data --meta and a training duration of 5 to {maximum} minutes")
     if (args.model is None) != (args.data is None):
         parser.error("--model and --data must be provided together")
     if args.model is not None:
@@ -410,7 +430,9 @@ def main():
         mode = "256-token rollouts" if args.full_rollout else "short-answer rollouts"
         if args.batch4_trial:
             config["batch4_trial"] = True
-            print("Native TP1 EP128, three batches, four requests per Die, 12/40 or 40/40 offload", flush=True)
+            config["gsm8k_epoch"] = args.gsm8k_epoch
+            batches = 50 if args.gsm8k_epoch else 3
+            print(f"Native TP1 EP128, {batches} batches, four requests per Die, 12/40 or 40/40 offload", flush=True)
         else:
             print(f"Native Ascend V4.1 TP1 with EP128 adapter, two updates, {mode}", flush=True)
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -418,6 +440,7 @@ def main():
         # Keep all actor and engine modules together, ahead of the mounted main checkout on sys.path.
         for source in Path(__file__).resolve().parent.glob("ds41_*.py"):
             (directory / source.name).write_bytes(source.read_bytes())
+        (directory / "ds41_report.html").write_bytes(Path(__file__).with_name("ds41_report.html").read_bytes())
     elif training:
         (directory / "ds41_entry.py").write_bytes((ROOT / "ds41_entry.py").read_bytes())
     for filename, data in {"start.sh": BOOT, "ds41_probe.py": SMOKE, "probe.json": json.dumps(config),
@@ -432,7 +455,7 @@ def main():
             engine = "HP + independent vLLM" if args.vllm else "shared HP"
             if args.native:
                 engine = "HP + native vLLM-Ascend"
-            label = "Three GRPO batches" if args.batch4_trial else "Two GRPO updates"
+            label = f"{batches} GRPO batches" if args.batch4_trial else "Two GRPO updates"
             print(f"{label}, 256 ranks, {engine}")
         else:
             print("Master + 15 workers. HCCL check only.")

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hyper-RL · DeepSeek V4.1 性能报告</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f7;color:#163043;font:14px/1.65 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1330px;margin:auto;padding:26px}header{background:#102e43;color:#fff;padding:24px 30px;border-radius:16px}h1{margin:3px 0 7px;font-size:27px;letter-spacing:.3px}
+header small{color:#7dd7ca;letter-spacing:2px}header div{color:#cfdee9}h2{margin:24px 0 10px;font-size:19px}h3{font-size:15px;margin:0}p{color:#486071;margin:8px 0}
+section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}#kpi{grid-template-columns:repeat(4,minmax(0,1fr));margin-top:16px}
+article{background:white;border:1px solid #e0e7eb;border-radius:13px;padding:15px 18px;min-width:0}b{display:block;font-size:24px;color:#0a6272}
+svg{display:block;width:100%;overflow:visible}text{font-size:11px;fill:#556a78}circle:hover{r:5px;stroke:#10374a;stroke-width:1.5px}
+i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px}span{display:inline-block;margin:5px 13px 0 0;font-size:12px}
+.scroll{overflow:auto}table{width:100%;white-space:nowrap;border-collapse:collapse}td,th{padding:6px 10px;text-align:right;border-bottom:1px solid #e2ecf1}tr:hover{background:#eef8f6}
+a{color:#096681}button{float:right;padding:6px 12px;border:0;border-radius:6px;color:#123447;background:#d1f5ec;cursor:pointer}
+@media(max-width:800px){main{padding:10px}section{grid-template-columns:1fr}#kpi{grid-template-columns:repeat(2,1fr)}b{font-size:19px}}
+@media print{article{break-inside:avoid}button{display:none}main{padding:0}body{print-color-adjust:exact}}
+</style><main>
+<header><button onclick="window.print()">打印 / 存为 PDF</button><small>HYPER-RL　 /　 GSM8K　 /　 GRPO</small>
+<h1>DeepSeek V4.1 Flash 训推性能</h1><div>@@RUN@@　·　16 台 A3　·　256 Die　·　TP1 / EP128　·　每题 8 条　·　每 Die 4 请求</div></header>
+<section id="kpi"></section>
+<h2>奖励与训练信号</h2><section id="quality"></section>
+<p>训练奖励按更新前的 1,024 条采样统计。测试奖励按评测时的独立题目统计，连线仅连接已测点。测试数据不参与反向。横轴为数据批次，0 表示初始模型。悬停数据点查看精确值。</p>
+<h2>端到端用时与吞吐</h2><section id="speed"></section>
+<p>阶段时间采用主进程墙钟，包含等待。发布包括权重复制、校验与同步。有效 token 计至首个 EOS，调度量按固定 256 个解码位置计算。批内吞吐不含独立评测、初始化和回收。</p>
+<h2>训练与推理的 LogP 差异</h2><section id="diff"></section>
+<p>按相同策略版本和采样动作对齐，差值为 HP 重算减 vLLM 采样。误差分位数按每批有效 token 统计。最大偏差的题号、种子和从零开始的回答位置见 metrics.csv。</p>
+<h2>分布式等待与显存</h2><section id="dist"></section>
+<p>分布式时间为 256 个进程的统计，不同进程的耗时不能相加。显存为各进程框架分配峰值的最大值，不含框架外占用。</p>
+<h2>逐批明细</h2><article class="scroll"><table id="table"></table></article>
+<p><a href="metrics.csv">完整训练指标 CSV</a>　<a id="evlink" href="test_rewards.csv">测试指标 CSV</a>　<a href="metrics.json">汇总及曲线数据 JSON</a></p></main>
+<script>
+const {train:t,test:e,summary:s}=@@DATA@@;
+const fmt=(x,d=2)=>x==null?"—":x.toLocaleString("zh-CN",{maximumFractionDigits:d,minimumFractionDigits:d});
+const pc=x=>x==null?"未评测":fmt(x*100)+"%";
+const items=[["数据批次 / 有效更新",s.batches+" / "+s.updates],["累计训练奖励",pc(s.train_reward)],["最近测试奖励",pc(s.test_reward)],["训练有效 token/s",fmt(s.tokens_s,1)],["批内用时 · 分",fmt(s.batch_total_s/60,1)],["测试用时 · 分",fmt(s.evaluation_s/60,1)],["总墙钟 · 小时",s.wall_s?fmt(s.wall_s/3600):"未结束"],["LogP MAE / 最大绝对差",fmt(s.mean_abs_logp,5)+" / "+fmt(s.max_abs_logp,3)]];
+document.getElementById("kpi").innerHTML=items.map(([k,v])=>"<article>"+k+"<b>"+v+"</b></article>").join("");
+const colors=["#087f83","#d65c29","#4f64bb","#a15595","#9b7300"];
+function plot(group,title,lines,percent=false){
+ const card=document.createElement("article");document.getElementById(group).appendChild(card);
+ let series=lines.map(([name,key,data=t])=>[name,data.filter(r=>Number.isFinite(r[key])).map(r=>[r.batch,r[key]*(percent?100:1)])]);
+ const vals=series.flatMap(a=>a[1].map(p=>p[1]));
+ if(!vals.length){card.innerHTML="<h3>"+title+"</h3><p>暂无测量数据</p>";return}
+ const hi=percent?100:(Math.max(0,...vals)*1.08||Math.max(...vals.map(Math.abs))*.1||1),lo=Math.min(0,...vals)*1.05;
+ const end=t[t.length-1].batch, x=n=>65+475*n/Math.max(end,1),y=n=>185-164*(n-lo)/(hi-lo);
+ let svg='<svg viewBox="0 0 558 215" role="img" aria-label="'+title+'">';
+ for(let i=0;i<=4;i++){let v=lo+(hi-lo)*i/4,py=y(v);svg+='<path d="M65 '+py+'H540" stroke="#e4ebef"/><text x="58" text-anchor="end" y="'+(py+4)+'">'+Number(v.toPrecision(3))+'</text>'}
+ for(let n of new Set([0,...t.map(r=>r.batch).filter(n=>t.length<12||n%5===0),end]))svg+='<text text-anchor="middle" x="'+x(n)+'" y="205">'+n+'</text>';
+ let legend="";
+ series.forEach(([name,pts],k)=>{if(!pts.length)return;let c=colors[k];
+ legend+='<span><i style="background:'+c+'"></i>'+name+'</span>';
+ svg+='<polyline stroke="'+c+'" stroke-width="2.2" fill="none" points="'+pts.map(([a,b])=>x(a)+","+y(b)).join(" ")+'"/>';
+ for(let [n,v] of pts)svg+='<circle cx="'+x(n)+'" cy="'+y(v)+'" r="3" fill="'+c+'"><title>批次 '+n+' · '+name+' '+Number(v.toPrecision(6))+(percent?"%":"")+'</title></circle>';
+ });
+ card.innerHTML="<h3>"+title+"</h3>"+legend+svg+"</svg>";
+}
+plot("quality","答对率 · %",[["训练","reward"],["独立测试","reward",e]],true);
+plot("quality","组内有差异的题目 · 共 128 题",[["有效组","mixed_groups"]]);
+plot("quality","平均回答长度 · token",[["训练","mean_length"],["测试","mean_length",e]]);
+plot("quality","达到长度上限 · %",[["训练","limit_rate"],["测试","limit_rate",e]],true);
+plot("quality","策略目标与梯度",[["GRPO 损失","grpo_loss"],["裁剪前梯度范数","norm"]]);
+plot("quality","概率比超出 0.8 至 1.2 · %",[["有效 token 占比","ratio_outside"]],true);
+plot("speed","单批耗时 · 秒",[["合计","batch_s"],["推理与判奖","rollout_s"],["HP 前反向","hp_s"],["梯度归并","accumulate_s"],["AdamW 阶段","optimizer_s"]]);
+plot("speed","权重发布 · 秒",[["发布及同步","publish_sync_s"]]);
+plot("speed","训练阶段 · 秒",[["前向和损失","forward_loss_s"],["反向与同步等","backward_sync_s"],["其中卸载打包","pack_s"]]);
+plot("speed","激活卸载 · GiB",[["主进程累计","offload_gib"],["最忙进程","offload_gib_max"]]);
+plot("speed","集群吞吐 · token/s",[["推理有效","rollout_tokens_s"],["推理调度","scheduled_tokens_s"],["训练有效","train_tokens_s"],["整批有效","tokens_s"]]);
+plot("speed","四次 HP 前反向 · 秒",[1,2,3,4].map(i=>["微批 "+i,"lane"+i+"_hp_s"]));
+plot("diff","典型误差与有符号偏差",[["MAE","mean_abs_logp"],["RMSE","logp_rmse"],["平均差","logp_bias"]]);
+plot("diff","绝对误差尾部",[["P95","logp_p95"],["P99","logp_p99"],["最大","max_abs_logp"]]);
+plot("dist","梯度归约与主机传输 · 秒",[["中位数","reduce_d2h_p50"],["P95","reduce_d2h_p95"],["最慢","reduce_d2h_max"]]);
+plot("dist","优化器各阶段最慢进程 · 秒",[["CPU 计算","cpu_math_max"],["状态与范数","state_norm_max"],["裁剪同步","clip_sync_max"],["权重回传","gather_h2d_max"]]);
+plot("dist","全局累计显存峰值 · GiB",[["最大","max_peak_gib"]]);
+plot("dist","独立评测 · 秒",[["评测耗时","seconds",e]]);
+document.getElementById("evlink").hidden=!e.length;
+const labels=["批次","版本","训练奖励","有效组","有效 token","推理 s","HP s","归并 s","AdamW s","发布 s","整批 s","MAE","最大绝对差"];
+document.getElementById("table").innerHTML="<tr>"+labels.map(v=>"<th>"+v+"</th>").join("")+"</tr>"+t.map(r=>"<tr>"+[r.batch,r.version,pc(r.reward),r.mixed_groups,r.tokens,...[r.rollout_s,r.hp_s,r.accumulate_s,r.optimizer_s,r.publish_sync_s,r.batch_s].map(v=>fmt(v)),fmt(r.mean_abs_logp,6),fmt(r.max_abs_logp,5)].map(v=>"<td>"+v+"</td>").join("")+"</tr>").join("");
+</script></html>

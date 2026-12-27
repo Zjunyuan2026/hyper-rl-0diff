@@ -56,14 +56,14 @@ def advantages(records: torch.Tensor) -> tuple[torch.Tensor, int]:
     return values.reshape(256, 4), int(counts.sum())
 
 
-def load_prompts(meta: Path) -> tuple:
+def load_prompts(meta: Path, split: Path = None) -> tuple:
     """Read all train rows in dataset order, with no filtering on difficulty or length."""
     import pyarrow.parquet as pq
     from tokenizers import Tokenizer
     from ds41_train import miles_chat_ids
     from hyper_rl.algorithm.reward import extract_answer
 
-    data = pq.read_table(meta / "train.parquet", columns=["question", "answer"]).to_pydict()
+    data = pq.read_table(split or meta / "train.parquet", columns=["question", "answer"]).to_pydict()
     tokenizer = Tokenizer.from_file(str(meta / "tokenizer.json"))
     targets = [extract_answer(answer) for answer in data["answer"]]
     if any(answer is None for answer in targets):

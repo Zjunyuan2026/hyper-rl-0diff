@@ -47,7 +47,20 @@ def _init_local_group(dist) -> None:
     dist.init_process_group("hccl", store=store, rank=0, world_size=1)
 
 
-def initialize(*, inference_probe=False):
+def configure_epoch_memory():
+    """Request base pages in this Linux worker before loading torch or allocating optimizer state."""
+    import ctypes
+
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+    set_thp_disable, get_thp_disable = 41, 42
+    if prctl(set_thp_disable, 1, 0, 0, 0) or prctl(get_thp_disable, 0, 0, 0, 0) != 1:
+        print("FLASH worker_memory_warning", os.environ.get("RANK"), ctypes.get_errno(), flush=True)
+    elif os.environ.get("RANK") == "0":
+        print("FLASH worker_memory", json.dumps(dict(thp_disabled=True)), flush=True)
+
+
+def initialize(*, inference_probe=False, epoch=False):
     rank, local, size = (int(os.environ[k]) for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
     host, port = os.environ["MASTER_ADDR"], int(os.environ["MASTER_PORT"]) + 7
     os.environ.update(ASCEND_RT_VISIBLE_DEVICES=str(local), VLLM_ENABLE_V1_MULTIPROCESSING="0",
@@ -71,7 +84,7 @@ def initialize(*, inference_probe=False):
     expected = None if inference_probe else select_backends(fused=True, indexer="cann", attention="cann")
     if policy["level"] != 3:
         raise RuntimeError("Level 3 required")
-    all_ranks, ep, pair = topology(host, port, rank, size)
+    all_ranks, ep, pair = topology(host, port, rank, size, timeout_minutes=30 if epoch else 12)
     if (all_ranks.rank(), ep.rank(), pair.rank()) != (rank, rank % (size // 2), rank // (size // 2)):
         raise RuntimeError("Inconsistent HCCL member rank")
     if rank == 0:
@@ -157,8 +170,11 @@ if __name__ == "__main__":
         probe(*initialize())
     else:
         spec = json.loads(Path(sys.argv[1]).read_bytes())
+        epoch = spec.get("gsm8k_epoch", False)
+        if epoch:
+            configure_epoch_memory()
         if spec.get("native"):
             configure_native_opp(moe_graph=spec.get("moe_graph", False))
-        topology = initialize()
+        topology = initialize(epoch=epoch)
         from ds41_vtrain import run
         run(Path(sys.argv[1]), *topology)

@@ -27,11 +27,11 @@ _FACTORY = None
 _SOURCE = None
 
 
-def topology(host, port, rank, world):
+def topology(host, port, rank, world, *, timeout_minutes=12):
     """Keep vLLM's singleton default world separate from the multi-node training and MoE groups."""
     import torch.distributed.distributed_c10d as c10d
 
-    timeout = timedelta(minutes=12)
+    timeout = timedelta(minutes=timeout_minutes)
     store = dist.TCPStore(host, port, world, rank == 0, timeout)
 
     def build(size, index, name):

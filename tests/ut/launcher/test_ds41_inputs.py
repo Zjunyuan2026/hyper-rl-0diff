@@ -132,7 +132,16 @@ class TestInputs(unittest.TestCase):
             self.assertTrue(json.loads((folder / "probe.json").read_bytes())["batch4_trial"])
             for module in ("ds41_entry", "ds41_batch_step", "ds41_batch_trial", "ds41_vrun", "ds41_update"):
                 self.assertTrue((folder / (module + ".py")).stat().st_size)
-            for flags in (batch[:-1], batch + ["--pipeline-adam"]):
+            with patch.object(launcher, "ROOT", root), patch.object(sys, "argv", args+batch+[
+                    "--gsm8k-epoch", "--minutes", "540"]), patch.object(ds41_preflight, "checkpoint"), \
+                    patch.object(ds41_preflight, "parquet"), patch.object(launcher, "prepare_training", return_value={}), \
+                    patch.object(launcher, "check_paged_package"), patch.object(launcher, "kube") as kube:
+                launcher.main()
+            folder = Path(kube.call_args.args[-1]).parent
+            self.assertTrue(json.loads((folder / "probe.json").read_bytes())["gsm8k_epoch"])
+            self.assertTrue((folder / "ds41_report.html").is_file())
+            for flags in (batch[:-1], batch + ["--pipeline-adam"], ["--gsm8k-epoch"],
+                          batch + ["--gsm8k-epoch", "--minutes", "541"]):
                 with patch.object(sys, "argv", args + flags), patch("sys.stderr"), self.assertRaises(SystemExit):
                     launcher.main()
             for flags, layers in (([], 40), (["--no-activation-offload"], 0), (["--offload-layers", "0"], 0),

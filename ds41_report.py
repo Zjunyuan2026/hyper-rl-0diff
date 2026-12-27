@@ -1,0 +1,94 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Write a self-contained offline report, using only the Python standard library."""
+
+import argparse
+import csv
+import html
+import io
+import json
+from pathlib import Path
+
+from ds41_metrics import action_metrics, flatten, profile_summary
+
+
+def write(path, content):
+    """Readers always see the previous or the next complete file."""
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(content, encoding="utf-8")
+    temp.replace(path)
+
+
+def _csv(path, rows):
+    if rows:
+        stream = io.StringIO()
+        writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
+        writer.writeheader()
+        writer.writerows(rows)
+        write(path, "\ufeff"+stream.getvalue())
+
+
+def make_report(output, wall_s=None):
+    records = json.loads((output/"steps.json").read_bytes())
+    evaluation = output/"evaluation.json"
+    tests = json.loads(evaluation.read_bytes()) if evaluation.exists() else []
+    rows = []
+    for report in records:
+        batch = report["batch"]
+        row = flatten(report)
+        if "max_abs_logp" not in row:
+            samples = [s for rank in range(256)
+                       for s in json.loads((output/f"batch-{batch}-rank-{rank}.json").read_bytes())]
+            row.update(action_metrics(samples))
+        if row["paired_tokens"] != row["tokens"]:
+            raise ValueError("Incomplete LogP coverage")
+        row.update(profile_summary(output/f"adam_profile-{batch}.json"))
+        stage = output/f"stage_profile-{batch}.json"
+        if stage.exists():
+            row.update(profile_summary(stage))
+        rows.append(row)
+    if not rows:
+        raise ValueError("No complete batches")
+    _csv(output/"metrics.csv", rows)
+    _csv(output/"test_rewards.csv", tests)
+    seconds = sum(r["batch_s"] for r in rows)
+    tokens = sum(r["tokens"] for r in rows)
+    count = sum(r["responses"] for r in rows)
+    summary = dict(batches=len(rows), updates=sum(r["updated"] for r in rows), responses=count,
+                   tokens=tokens, train_reward=sum(r["correct"] for r in rows)/count,
+                   test_reward=tests[-1]["reward"] if tests else None,
+                   batch_total_s=seconds, evaluation_s=sum(t["seconds"] for t in tests),
+                   wall_s=wall_s, tokens_s=tokens/seconds,
+                   job_tokens_s=tokens/wall_s if wall_s else None,
+                   mean_abs_logp=sum(r["mean_abs_logp"]*r["tokens"] for r in rows)/tokens,
+                   max_abs_logp=max(r["max_abs_logp"] for r in rows),
+                   logp_rmse=(sum(r["logp_rmse"]**2*r["tokens"] for r in rows)/tokens)**.5,
+                   peak_gib=max(r["max_peak_gib"] for r in rows),
+                   publish_sync_s=sum(r["publish_sync_s"] for r in rows))
+    doc = json.dumps(dict(summary=summary, train=rows, test=tests), allow_nan=False, indent=1)
+    write(output/"metrics.json", doc)
+    template = Path(__file__).with_name("ds41_report.html").read_text(encoding="utf-8")
+    page = template.replace("@@RUN@@", html.escape(output.name)).replace("@@DATA@@", doc.replace("<", r"\u003c"))
+    write(output/"report.html", page)
+    return summary
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--wall-s", type=float)
+    args = parser.parse_args()
+    print("FLASH report", json.dumps(make_report(args.output, args.wall_s)))
+    print("Report", (args.output/"report.html").resolve())
