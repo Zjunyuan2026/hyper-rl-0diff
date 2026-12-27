@@ -41,6 +41,9 @@ def _csv(path, rows):
 
 
 def make_report(output, wall_s=None, *, interrupted=False):
+    manifest = output / "probe.json"
+    spec = json.loads(manifest.read_bytes()) if manifest.exists() else {}
+    strict = spec.get("strict256") and spec.get("eval_batches") == [0, 10]
     steps = output/"steps.json"
     records = json.loads(steps.read_bytes()) if steps.exists() else []
     evaluation = output/"evaluation.json"
@@ -69,6 +72,14 @@ def make_report(output, wall_s=None, *, interrupted=False):
     count = sum(r["responses"] for r in rows)
     complete = ([r["batch"] for r in rows] == list(range(1, 51))
                 and [e["batch"] for e in tests] == list(range(0, 51, 10)))
+    if strict:
+        complete = ([r["batch"] for r in rows] == list(range(1, 11))
+                    and [e["batch"] for e in tests] == [0, 10]
+                    and all(e["version"] == e["batch"] and e["questions"] == 500 for e in tests)
+                    and all(r["strict256"] and r["updated"] and r["responses"] == 1024
+                            and r["bitdiff"] == r["post_publish_bitdiff"] == r["max_abs_logp"] == 0 for r in rows))
+        if wall_s and not interrupted and not complete:
+            raise ValueError("Incomplete strict training or held-out evaluation")
     state = "interrupted" if interrupted else "complete" if complete and wall_s else "snapshot"
     summary = dict(state=state, batches=len(rows), evaluations=len(tests),
                    updates=sum(r["updated"] for r in rows), responses=count,
@@ -85,6 +96,9 @@ def make_report(output, wall_s=None, *, interrupted=False):
     doc = json.dumps(dict(summary=summary, train=rows, test=tests), allow_nan=False, indent=1)
     write(output/"metrics.json", doc)
     template = Path(__file__).with_name("ds41_report.html").read_text(encoding="utf-8")
+    if strict:
+        template = template.replace(" / 50 ", " / 10 ").replace(" / 6 ", " / 2 ")
+        template = template.replace("DeepSeek V4.1 Flash", "DeepSeek V4.1 Flash (Strict 0Diff)")
     page = template.replace("@@RUN@@", html.escape(output.name)).replace("@@DATA@@", doc.replace("<", r"\u003c"))
     write(output/"report.html", page)
     return summary

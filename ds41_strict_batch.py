@@ -23,7 +23,9 @@ import torch.distributed as dist
 
 from ds41_batch_plan import advantages, assignments, load_prompts, schedule
 from ds41_batch_step import _records, score_batch, train_four
+from ds41_report import write
 from ds41_storage import load
+from ds41_strict_metrics import check_actions, collect_profiles, evaluate, snapshot
 from ds41_vengine import Engine
 
 
@@ -166,6 +168,12 @@ def run_batches(output: Path, meta: Path, model_args: tuple, actor, optimizer, p
     plan = schedule(list(map(len, dataset[1])))[:steps]
     if world.size() != 256 or optimizer.version or pool is None or steps not in (2, 10):
         raise RuntimeError("Unexpected strict batch initialization")
+    history = []
+    if steps == 10:
+        test = load_prompts(meta, Path("/inputs/data/test.parquet"))
+        if (len(test[1]) != 500 or max(map(len, test[1])) > 256
+                or set(map(tuple, test[1])) & set(map(tuple, dataset[1]))):
+            raise ValueError("Expected 500 disjoint held-out questions within the strict context")
     dist.barrier(group=world)
     actor_bytes = torch.npu.memory_allocated()
     status("strict_plan", steps=steps, questions_per_step=128, responses_per_step=1024, actions=256)
@@ -175,7 +183,10 @@ def run_batches(output: Path, meta: Path, model_args: tuple, actor, optimizer, p
     dist.barrier(group=world)
     status("published", version=0, tensors=len(actor.state_dict()), ranks=256)
     reports = []
+    if steps == 10:
+        evaluate(engine, world, test, output, 0, history, status)
     for index, step in enumerate(plan, 1):
+        status("batch4_start", batch=index, version=engine.version)
         started = time.monotonic()
         report, samples = _update(actor, optimizer, pool, engine, dataset, step, status, actor_bytes)
         for lane, (sample, width) in enumerate(zip(samples, report["widths"], strict=True)):
@@ -187,15 +198,26 @@ def run_batches(output: Path, meta: Path, model_args: tuple, actor, optimizer, p
                           activation_offload=True, offload_layers=12 if width == 384 else 40,
                           offloaded_bytes=sample["spill_bytes"])
             path = output / f"step-{index}-lane-{lane+1}-rank-{world.rank()}.json"
-            path.write_text(json.dumps(record, allow_nan=False), encoding="utf-8")
+            write(path, json.dumps(record, allow_nan=False))
+        if steps == 10:
+            collect_profiles(optimizer, report, output, status)
         dist.barrier(group=world)
-        report["step_s"] = time.monotonic()-started
+        if steps == 10:
+            if not world.rank():
+                check_actions(output, report)
+            dist.barrier(group=world)
+        report["step_s"] = report["batch_s"] = time.monotonic()-started
         status("strict_timing", version=index, reward=report["reward"], rollout_s=report["rollout_s"],
                generated_tokens_s=report["tokens"]/report["rollout_s"], step_s=report["step_s"])
         status("step_complete", **report)
         reports.append(report)
         if world.rank() == 0:
-            (output / "steps.json").write_text(json.dumps(reports, allow_nan=False), encoding="utf-8")
+            write(output / "steps.json", json.dumps(reports, allow_nan=False))
+            if steps == 10:
+                snapshot(output, index, status)
+        dist.barrier(group=world)
+    if steps == 10:
+        evaluate(engine, world, test, output, steps, history, status)
     engine.release()
     dist.barrier(group=world)
     (output / f"rank-{world.rank()}.ok").touch()

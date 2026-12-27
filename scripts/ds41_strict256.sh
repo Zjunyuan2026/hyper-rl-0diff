@@ -27,6 +27,8 @@ if [[ -n "$active" ]]; then echo "Existing project jobs: $active" >&2; exit 1; f
 mkdir -p logs
 log=$(mktemp "logs/ds41-strict256-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 echo "Live log: $log"
+started=$SECONDS
+rc=0
 {
     date
     echo "Code: $src"
@@ -34,11 +36,33 @@ echo "Live log: $log"
         --zone "${ZONE:-production}" --minutes "$minutes" --strict-steps "$steps" --meta "$meta" \
         --model "${MODEL:-../models/DeepSeek/DeepSeek-V4.1-Flash-BF16-Miles}" \
         --data "${DATA:-../dataset/gsm8k-6400-500}"
-} 2>&1 | tee -a "$log"
+} 2>&1 | tee -a "$log" || rc=$?
+if (( rc != 0 )); then
+    job=$(grep -m1 -oE 'ds41-grpo-[0-9a-f]{16}' "$log" || true)
+    if [[ "$steps" == 10 && -n "$job" && -s "results/$job/evaluation.json" ]]; then
+        python -B "$src/ds41_report.py" "results/$job" --interrupted --wall-s "$((SECONDS-started))" \
+            2>&1 | tee -a "$log" || echo "Check saved step records for $job" >&2
+    fi
+    exit "$rc"
+fi
 if [[ "$mode" == train-check ]]; then echo "PASS strict256 preflight"; exit 0; fi
 job=$(grep -m1 -oE 'ds41-grpo-[0-9a-f]{16}' "$log")
+if [[ "$steps" == 10 ]]; then
+    python -B "$src/ds41_report.py" "results/$job" --wall-s "$((SECONDS-started))" 2>&1 | tee -a "$log"
+fi
 left=$(sudo -n kubectl get ascendjob,pod -n "$namespace" -l "ds41-probe=$job" -o name)
 if [[ -n "$left" ]]; then echo "Check resources: $left" >&2; exit 1; fi
+if [[ "$steps" == 10 ]]; then
+    plots=$(dirname "$audit")/ds41_strict_plots.py
+    if sudo -n kubectl exec -n "$namespace" "$audit_pod" -- python -B "/repo/$plots" \
+        render "/repo/results/$job/metrics.json" > "results/$job/plots.zip.tmp" 2>> "$log" &&
+        mv "results/$job/plots.zip.tmp" "results/$job/plots.zip" &&
+        python -B "$plots" unpack "results/$job" 2>&1 | tee -a "$log"; then
+        echo "PNG archive: results/$job/plots.zip" | tee -a "$log"
+    else
+        echo "PNG export failed. Retain report.html and retry rendering from metrics.json." | tee -a "$log"
+    fi
+fi
 python -B "$src/scripts/ds41_audit.py" "results/$job" 2>&1 | tee -a "$log"
 sudo -n kubectl exec -n "$namespace" "$audit_pod" -- python -B "/repo/$audit" "/repo/results/$job" \
     --meta "/repo/$meta_rel" 2>&1 | tee -a "$log"

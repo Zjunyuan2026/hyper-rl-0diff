@@ -257,12 +257,12 @@ def audit(folder, meta=None):
         check(all(r.get("engine") is None for r in reports), "Unexpected engine in shared HP run")
     seen = set()
     for step, report in enumerate(reports, 1):
-        questions = audit_step(folder, report, step, inputs=inputs, full=spec.get("full_rollout", False),
-                               prompt_format=spec.get("prompt_format"), strict=strict)
-        check(seen.isdisjoint(questions), "Prompts repeated across updates")
-        seen.update(questions)
+        rows = audit_step(folder, report, step, inputs=inputs, full=spec.get("full_rollout", False),
+                          prompt_format=spec.get("prompt_format"), strict=strict)
+        check(seen.isdisjoint(rows), "Prompts repeated across updates")
+        seen.update(rows)
     if inputs is not None:
-        print(f"PASS {questions*steps} GSM8K prompts and {8*questions*steps} recomputed rewards")
+        print(f"PASS {len(seen)} GSM8K prompts and {8*len(seen)} recomputed rewards")
     print("PASS HP two-step action and update records" if steps == 2 else "PASS HP ten-step action and update records")
 
 

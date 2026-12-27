@@ -207,7 +207,8 @@ def _read_node_logs(directory: Path, offsets: dict) -> None:
                 if "NPUWorkspaceAllocator tried to allocate" in line:
                     sys.exit(f"Workspace allocation failed in {log}: {line.strip()[:900]}")
                 if log.name == "node0.log" and ("FLASH " in line or "Error:" in line):
-                    print(line.rstrip()[:4096 if "FLASH batch4_complete" in line else 900], flush=True)
+                    full_step = "FLASH batch4_complete" in line or "FLASH step_complete" in line
+                    print(line.rstrip()[:4096 if full_step else 900], flush=True)
                 if ("torch.distributed.elastic.multiprocessing.errors.ChildFailedError:" in line or
                         "OutOfMemoryError:" in line or "RuntimeError: NPU out of memory" in line or
                         ("torch.distributed.DistNetworkError:" in line and "EADDRINUSE" in line)):
@@ -248,6 +249,12 @@ def monitor(namespace, name, directory, seconds=1500, training=False):
                                        and r["changed_dense"] > 0 and r["changed_expert"] > 0
                                        and r["bitdiff"] == r["post_publish_bitdiff"] == 0 for r in reports)):
                         sys.exit("Invalid strict training reports")
+                    if steps == 10:
+                        tests = json.loads((directory / "evaluation.json").read_bytes())
+                        if (spec.get("eval_batches") != [0, 10] or [t["batch"] for t in tests] != [0, 10]
+                                or any(t["questions"] != 500 or t["version"] != t["batch"] for t in tests)):
+                            sys.exit("Invalid strict evaluations")
+                        print("PASS 2 held-out evaluations of 500 questions", flush=True)
                     print(f"PASS {steps} strict GRPO updates, 16 nodes / 256 ranks", flush=True)
                     return
                 if ([r["version"] for r in reports] != [1, 2] or
@@ -437,6 +444,9 @@ def main():
                           activation_offload=True, offload_layers=12)
             config["strict_steps"] = args.strict_steps or 2
             config["questions_per_step"] = 128
+            if config["strict_steps"] == 10:
+                config["eval_batches"] = [0, 10]
+                print("Held-out GSM8K: 500 questions at steps 0 and 10 only", flush=True)
             print("Strict batch: 128 questions x 8 = 1024 responses, four microbatches per update", flush=True)
             print(f"Strict independent vLLM TP1, EP128, {config['strict_steps']} Miles chat updates, 256-token cap",
                   flush=True)
