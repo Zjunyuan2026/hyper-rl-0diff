@@ -37,6 +37,21 @@ DS41_PAGED_OPP=1 DS41_MOE_GRAPH=1 DS41_OFFLOAD_LAYERS=12 DS41_PINNED_SPILL=1 DS4
 
 `FLASH hp_profile` 和 `FLASH adam_profile` 以秒记录 256 个 rank 的最小值、中位数、P95、最大值和最大值所在 rank。每步的完整记录按 rank 顺序保存在 `hp_profile-版本.json` 和 `adam_profile-版本.json`。层计时包含主机提交与等待，最后未完成的 NPU 工作计入 `head_fence`。只打印耗时最长的层。激活保存耗时 `pack` 包含在前向内。优化器的 `reduce_d2h` 包括梯度打包、归约与传回，`max_bucket` 是其中最慢一桶。CPU 计算时间 `cpu_math` 可与回传和聚合 `gather_h2d` 重叠，主线程等待 CPU 的耗时看 `cpu_wait`。这些分项不能全部相加。
 
+### 可选的专家通信优化
+
+完整回答模式支持 `DS41_COMPACT_EP=1`。默认关闭，短回答逐位一致入口不接受该选项。HP 和原生 vLLM 共用同一组专家归属关系。新路径在设备上按专家编号和原始位置排序，主机仅接收计数并构造 HCCL 变长通信所需的列表。零命中的远端收发 0 行。每个发送方仅给自己的 3 个专家各留 1 个零行，以兼容空专家和没有真实输入的 rank。
+
+HP 在接收端本地重建基线的零行位置和分组边界，以维持分组矩阵乘法反向的归约顺序。推理直接按精简后的分组计算。回传依次恢复来源和 TopK 槽位顺序。EP128 单 token 解码每层每个 rank 从 390 行变为 9 行，包含本地行，实际通信耗时需单独测量。
+
+先在开发容器运行下面的对照。使用模型配置和合成 BF16 专家权重，核对 HP 分组、前向、输入梯度、路由权重梯度、两组专家投影梯度及原生推理专家输出。计时只覆盖开发组的局部专家通信和计算，不代表 EP128 整步速度。
+
+```bash
+cd /repo
+export DS41_PAGED_OPP=1 TASK_QUEUE_ENABLE=1
+source scripts/ds41_hp_env.sh
+torchrun --standalone --nproc-per-node=2 ds41_ep_probe.py results/flash-meta-KyPa0O
+```
+
 ### 可选的单 token MoE 局部 ACL 图
 
 `DS41_MOE_GRAPH=1` 在原生 vLLM 解码器的 40 层中捕获共享专家和路由打分、TopK 及权重归一化。

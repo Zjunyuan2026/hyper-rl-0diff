@@ -28,6 +28,11 @@ meta=${META:-results/flash-meta-KyPa0O}
 zone=${ZONE:-production}
 minutes=${MINUTES:-55}
 train_flags=()
+case "${DS41_COMPACT_EP-0}" in
+    0) ;;
+    1) train_flags+=(--compact-ep) ;;
+    *) echo 'DS41_COMPACT_EP must be 0 or 1' >&2; exit 2 ;;
+esac
 case "${DS41_PINNED_SPILL-0}" in
     0) ;;
     1) train_flags+=(--pinned-spill) ;;

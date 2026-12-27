@@ -322,6 +322,7 @@ def main():
     parser.add_argument("--moe-graph", action="store_true", help="Capture shared MLP and router for native decode")
     parser.add_argument("--pinned-spill", action="store_true", help="Use bounded pinned host slabs for HP activations")
     parser.add_argument("--pipeline-adam", action="store_true", help="Overlap CPU AdamW with weight all-gather")
+    parser.add_argument("--compact-ep", action="store_true", help="Device routing with local expert padding only")
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--no-activation-offload", dest="offload_layers", action="store_const", const=0,
                          help="Keep HP saved activations on the NPU during full native rollouts")
@@ -342,6 +343,8 @@ def main():
         parser.error("--full-rollout requires --native")
     if args.moe_graph and not args.full_rollout:
         parser.error("--moe-graph requires --full-rollout")
+    if args.compact_ep and not args.full_rollout:
+        parser.error("--compact-ep requires --full-rollout")
     if (args.pinned_spill or args.pipeline_adam) and not args.full_rollout:
         parser.error("Pinned spill and pipelined AdamW require --full-rollout")
     if args.pinned_spill and args.offload_layers == 0:
@@ -389,6 +392,7 @@ def main():
                 config["moe_graph"] = True
                 print("Native ACL graph: single-token shared MLP and router", flush=True)
             config.update(full_rollout=True, prompt_format="miles_chat",
+                          compact_ep=args.compact_ep,
                           pinned_spill=args.pinned_spill, pipeline_adam=args.pipeline_adam,
                           activation_offload=layers > 0, offload_layers=layers)
             print(f"HP activation offload={layers}/40 layers, AdamW on CPU", flush=True)

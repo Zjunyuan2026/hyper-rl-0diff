@@ -211,7 +211,7 @@ def audit(folder, meta=None):
         check(all(r.get("offload_layers") == layers for r in reports), "Offload depth differs from manifest")
         check(all(r.get("moe_graph", False) is spec.get("moe_graph", False) for r in reports),
               "MoE graph mode differs from manifest")
-        for key in ("pipeline_adam", "pinned_spill"):
+        for key in ("pipeline_adam", "pinned_spill", "compact_ep"):
             check(all(r.get(key, False) is spec.get(key, False) for r in reports), f"{key} differs from manifest")
     if spec.get("vllm"):
         audit_publications((folder / "runs/probe/node0.log").read_text(encoding="utf-8", errors="replace"), reports,

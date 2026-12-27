@@ -89,9 +89,10 @@ class LocalExperts(nn.Module):
 
     is_internal_router = True
 
-    def __init__(self, group, **options):
+    def __init__(self, group, *, compact_ep=False, **options):
         super().__init__()
         self.group = group
+        self.compact_ep = compact_ep
         if (options["num_experts"], options["top_k"], options["scoring_func"]) != (384, 6, "sqrtsoftplus"):
             raise ValueError("Unexpected Flash routing policy")
         if options["shared_experts"] is None or options["hash_indices_table"] is not None:
@@ -122,7 +123,7 @@ class LocalExperts(nn.Module):
         return shared_out, ids, w
 
     def forward(self, hidden_states, router_logits, input_ids=None):
-        from ds41_experts import route
+        from ds41_experts import compact_route, route
 
         if self.decode_graph is not None and hidden_states.size(0) == 1:
             shared_out, ids, w = self.decode_graph.run(self.project, hidden_states, router_logits)
@@ -132,7 +133,10 @@ class LocalExperts(nn.Module):
             return self.refs[1](hidden_states)
         else:
             shared_out, ids, w = self.project(hidden_states, router_logits)
-        y = route(hidden_states, ids, 3, self.group, self.compute)
+        if self.compact_ep:
+            y = compact_route(hidden_states, ids, 3, self.group, self.compute, native=True)
+        else:
+            y = route(hidden_states, ids, 3, self.group, self.compute)
         return (shared_out.float() + self.scale * (y.float() * w[..., None]).sum(1)).to(hidden_states.dtype)
 
 
@@ -376,7 +380,8 @@ def install(meta, stage, group, actor, *, progress=False, full=False, trace=None
         preserve_cache_pages(AscendDSAV41MetadataBuilder, log=progress)
 
     rows = Rows(meta, stage)
-    native.FusedMoEFactory = lambda **options: LocalExperts(group, **options)
+    compact_ep = actor.model.layers[0].mlp.experts.compact_ep
+    native.FusedMoEFactory = lambda **options: LocalExperts(group, compact_ep=compact_ep, **options)
     # Suppress private multi-hundred-GiB table allocation. The gate remains a native AscendEngram.
     native._engram_enabled_for_runtime = lambda *args: False
     cls = native.AscendDeepseekV41LLMForCausalLM

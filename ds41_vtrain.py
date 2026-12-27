@@ -155,6 +155,9 @@ def run(path, rank, device, expected, world, ep, pair):
     full = spec.get("full_rollout", False)
     pinned = spec.get("pinned_spill", False)
     pipeline = spec.get("pipeline_adam", False)
+    compact_ep = spec.get("compact_ep", False)
+    if not isinstance(compact_ep, bool) or (compact_ep and not full):
+        raise ValueError("Compact expert routing requires full native rollouts")
     moe_graph = spec.get("moe_graph", False)
     if not isinstance(moe_graph, bool) or (moe_graph and not full):
         raise ValueError("MoE decode graphs require full native rollouts")
@@ -176,13 +179,14 @@ def run(path, rank, device, expected, world, ep, pair):
     meta = Path(spec["metadata"])
     model_args = (Path(spec["model"]), meta, Path(spec["stage"]), ep, device, expected)
     status("loading", world=256, ep=128, engine=backend)
-    actor = load(*model_args)
+    actor = load(*model_args, compact_ep=compact_ep)
     opt = ShardedAdam(actor, pair, world_group=world, pipeline=pipeline)
     pool = PinnedSpill() if pinned else None
     trials = 8 if full else 4
     if full:
         status("offload", activation=activation_offload, layers=offload_layers, optimizer="cpu")
-        status("performance", pinned_spill=pinned, pipeline_adam=pipeline, threads=torch.get_num_threads(),
+        status("performance", compact_ep=compact_ep, pinned_spill=pinned, pipeline_adam=pipeline,
+               threads=torch.get_num_threads(),
                buckets=len(opt.parts))
         if spec.get("prompt_format") != "miles_chat":
             raise RuntimeError("Expected a Miles chat run manifest")
@@ -379,7 +383,7 @@ def run(path, rank, device, expected, world, ep, pair):
                           optimizer_s=updated-backward_done, publish_check_s=checked-updated)
             if full:
                 report.update(activation_offload=activation_offload, offload_layers=offload_layers,
-                              pinned_spill=pinned, pipeline_adam=pipeline)
+                              compact_ep=compact_ep, pinned_spill=pinned, pipeline_adam=pipeline)
                 if moe_graph:
                     report["moe_graph"] = True
                 status("timing", version=opt.version, release_s=released-generated,

@@ -126,7 +126,8 @@ class FrozenRows:
         return torch.frombuffer(bytearray(data), dtype=torch.bfloat16).reshape(*ids.shape, 256).to(ids.device)
 
 
-def load(model_root: Path, metadata: Path, folder: Path, group, device, backends, *, empty_replica=False):
+def load(model_root: Path, metadata: Path, folder: Path, group, device, backends, *,
+         empty_replica=False, compact_ep=False):
     """Read BF16 expert slices directly into their owners. Preserve FP32 routing and mHC parameters."""
     import torch
     import torch.distributed as dist
@@ -147,7 +148,7 @@ def load(model_root: Path, metadata: Path, folder: Path, group, device, backends
             rows = layer.engram.logical_num_embeddings
             del layer.engram.embed
             layer.engram.embed = FrozenRows(folder, key, rows)
-    shard_experts(model, group)
+    shard_experts(model, group, compact_ep=compact_ep)
     model.to_empty(device=device)
     rebuild_materialized_state(model, MaterializationContext(reason="checkpoint_load", device=device))
     model.to(dtype=torch.bfloat16)

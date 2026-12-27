@@ -91,11 +91,75 @@ def route(values: torch.Tensor, ids: torch.Tensor, local: int, group, compute) -
     return Permutation.apply(outgoing, undo, order)[:slots.shape[0]].view(*ids.shape, width)
 
 
+def _device_order(keys, groups):
+    # Encode the original row as a tie-breaker even on unstable device sort implementations.
+    n = keys.numel()
+    if not n or n * groups > 2**24:
+        raise ValueError("Expert routing key exceeds the exact device sort range")
+    positions = torch.arange(n, dtype=torch.int32, device=keys.device)
+    order = torch.sort(keys.int() * n + positions).indices
+    return order, torch.sort(order.int()).indices
+
+
+def _training_layout(incoming, received, peers, local, rank):
+    # Recreate the old per-source zero positions locally. Removing those positions can change
+    # the grouped GEMM reduction tree for BF16 weight gradients even if the sums are equivalent.
+    groups = peers * local
+    indices = torch.arange(groups, device=incoming.device, dtype=torch.int32)
+    missing = torch.cat((indices[:rank * local], indices[(rank + 1) * local:]))
+    origins = torch.repeat_interleave(indices, received.long(), output_size=len(incoming))
+    origins = torch.cat((origins, missing))
+    keys = origins.remainder(local) * peers + origins.div(local, rounding_mode="floor")
+    order, inverse = _device_order(keys, groups)
+    padded = torch.cat((incoming, incoming.new_zeros((len(missing), incoming.shape[1]))))
+    lengths = received.view(peers, local).long().sum(0) + peers - 1
+    return padded, order, inverse, lengths
+
+
+def compact_route(values: torch.Tensor, ids: torch.Tensor, local: int, group, compute, *,
+                  native: bool = False) -> torch.Tensor:
+    """Route real slots across peers, keeping one zero row per expert on its own rank."""
+    peers = dist.get_world_size(group)
+    rank = group.rank()
+    total = peers * local
+    if (values.ndim != 2 or ids.ndim != 2 or len(values) != len(ids) or not ids.numel()
+            or ids.device != values.device or ids.dtype not in (torch.int32, torch.int64) or local < 1):
+        raise ValueError("Invalid expert routing inputs")
+    width = values.shape[1]
+    local_ids = torch.arange(local, device=values.device, dtype=torch.int32)
+    flat = torch.cat((ids.detach().reshape(-1), local_ids + rank * local))
+    counts = torch.histc(flat.float(), bins=total, min=0, max=total - 1).int()
+    received = torch.empty_like(counts)
+    dist.all_to_all_single(received, counts, group=group)
+    order, undo = _device_order(flat, total)
+    slots = values[:, None, :].expand(-1, ids.shape[1], -1).reshape(-1, width)
+    packed = Permutation.apply(torch.cat((slots, values.new_zeros((local, width)))), order, undo)
+    # HCCL variable splits need host lists. Transfer both count vectors together, never the route IDs.
+    sent, sizes = torch.stack((counts, received)).cpu().view(2, peers, local)
+    send = sent.sum(1).tolist()
+    receive = sizes.sum(1).tolist()
+    if sum(send) != flat.numel() or receive[rank] < local:
+        raise ValueError("Invalid expert indices or missing local expert rows")
+    incoming = Exchange.apply(packed, send, receive, group)
+    if native:
+        owners = torch.repeat_interleave(local_ids.repeat(peers), received.long(), output_size=sum(receive))
+        sort, unsort = _device_order(owners, local)
+        rows, lengths = incoming, sizes.sum(0)
+    else:
+        rows, sort, unsort, lengths = _training_layout(incoming, received, peers, local, rank)
+    grouped = Permutation.apply(rows, sort, unsort)
+    result = compute(grouped, lengths)
+    restored = Permutation.apply(result, unsort, sort)[:len(incoming)]
+    outgoing = Exchange.apply(restored, receive, send, group)
+    return Permutation.apply(outgoing, undo, order)[:ids.numel()].view(*ids.shape, width)
+
+
 def _forward(module, hidden, ids, weights):
     def compute(x, counts):
         return module.compute_experts(x, counts, module.gate_up_proj, module.down_proj)
 
-    values = route(hidden, ids, module.gate_up_proj.shape[0], module.group, compute)
+    dispatch = compact_route if module.compact_ep else route
+    values = dispatch(hidden, ids, module.gate_up_proj.shape[0], module.group, compute)
     # Accumulate in the original router order, independently of expert placement.
     terms = (values.float() * weights.float().unsqueeze(-1)).unbind(dim=1)
     output = terms[0]
@@ -104,7 +168,7 @@ def _forward(module, hidden, ids, weights):
     return output.to(hidden.dtype)
 
 
-def shard_experts(model: torch.nn.Module, group) -> None:
+def shard_experts(model: torch.nn.Module, group, *, compact_ep: bool = False) -> None:
     """Replace the meta expert storage before materialization, leaving HP's compute implementation intact."""
     for layer in model.model.layers:
         module = layer.mlp.experts
@@ -116,6 +180,7 @@ def shard_experts(model: torch.nn.Module, group) -> None:
             local = param.new_empty((param.shape[0] // size, *param.shape[1:]))
             setattr(module, key, torch.nn.Parameter(local))
         module.group = group
+        module.compact_ep = compact_ep
         module.forward = MethodType(_forward, module)
 
 

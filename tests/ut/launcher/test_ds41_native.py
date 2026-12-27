@@ -14,22 +14,91 @@
 # ============================================================================
 """Offline checks for the native EP adapter and immutable Engram rows."""
 from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+from threading import Barrier
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
 import torch
 
+from ds41_experts import compact_route, route
 from ds41_native import DecodeGraph, LayerTrace, LocalExperts, Rows, _causal_indices, _read_pages, _separate_pages
 from ds41_native import _check_continuous, _device_rows, _single_query, check_attention_branches
 from ds41_native import _validate_decode, native_config, preserve_cache_pages
 from ds41_native import release_weights, transfer
 from ds41_vrun import configure_native_opp
+
+
+class TestCompactEP(unittest.TestCase):
+    def test_asymmetric_exchange_and_gradients(self):
+        # Four sources, one idle owner, unequal local sequence lengths and repeated destinations.
+        peers, local = 4, 3
+        barrier = Barrier(peers, timeout=10)
+        packets = [None] * peers
+
+        def exchange(out, inp, receive=None, send=None, group=None):
+            rank = group.rank()
+            packets[rank] = inp.detach().clone().split(send or [local] * peers)
+            barrier.wait()
+            data = [p[rank] for p in packets]
+            self.assertEqual([len(x) for x in data], receive or [local] * peers)
+            out.copy_(torch.cat(data))
+            barrier.wait()
+
+        def run(rank):
+            group = SimpleNamespace(rank=lambda: rank)
+            ids = (torch.tensor([7, 2, 4, 0, 1, 8]).repeat(rank + 1, 1) + rank) % 9
+            x = torch.arange(len(ids) * 4).float().view(-1, 4).add(1).requires_grad_()
+            weights = torch.arange(ids.numel()).float().reshape_as(ids).add(1).requires_grad_()
+            coeff = torch.arange(local).float().add(1 + rank * local).requires_grad_()
+            layouts = []
+
+            def compute(rows, counts):
+                layouts.append((rows.detach().clone(), counts.tolist()))
+                return torch.cat([part * c for part, c in zip(rows.split(counts.tolist()), coeff)])
+
+            def check(fn):
+                y = fn(x, ids, local, group, compute)
+                loss = (y * weights.unsqueeze(-1)).sum()
+                return (y, *torch.autograd.grad(loss, (x, weights, coeff)))
+
+            reference = check(route)
+            actual = check(compact_route)
+            native = compact_route(x.detach(), ids, local, group, compute, native=True)
+            torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+            torch.testing.assert_close(layouts[1], layouts[0], atol=0, rtol=0)
+            torch.testing.assert_close(native, x[:, None] * (ids + 1)[..., None], atol=0, rtol=0)
+            self.assertEqual(len(layouts[2][0]), len(layouts[0][0]) - local * (peers - 1))
+
+        with patch("ds41_experts.dist.get_world_size", return_value=peers), \
+                patch("ds41_experts.dist.all_to_all_single", side_effect=exchange), \
+                ThreadPoolExecutor(max_workers=peers) as pool:
+            list(pool.map(run, range(peers)))
+
+    def test_device_order_and_ep128_volume(self):
+        group = SimpleNamespace(rank=lambda: 73)
+        ids = torch.tensor([[221, 220, 219, 1, 2, 383]])
+        payloads = []
+
+        def echo(out, inp, *args, **kwargs):
+            out.copy_(inp)
+            if inp.ndim == 2:
+                payloads.append(len(inp))
+
+        with patch("ds41_experts.dist.get_world_size", return_value=128), \
+                patch("ds41_experts.dist.all_to_all_single", side_effect=echo), \
+                patch("ds41_experts.np.argsort", side_effect=AssertionError("host sort")):
+            compact_route(torch.ones(1, 4), ids, 3, group, lambda x, counts: x, native=True)
+            self.assertEqual(payloads, [9, 9])
+            for bad in (-1, 384, 2**32):
+                with self.assertRaises(ValueError):
+                    compact_route(torch.ones(1, 4), torch.tensor([[bad]]), 3, group, lambda x, counts: x)
 
 
 class _Lookup:
