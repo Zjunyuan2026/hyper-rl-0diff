@@ -157,9 +157,19 @@ def trial(spec, output, actor, optimizer, pool, ep, status):
     rows = BatchRows(meta, stage)
     engine = NativeEngine(meta, stage, ep, actor, rank, capacity=512, moe_graph=True, probe_rows=rows)
     reports = []
+
+    def snapshot():
+        if not rank:
+            try:
+                make_report(output)
+            except (OSError, ValueError, ArithmeticError, KeyError) as exc:
+                status("report_warning", batch=len(reports), message=str(exc))
+
     dist.barrier(group=world)
     if epoch:
         evaluate(engine, rows, world, test, output, 0, history, status)
+        snapshot()
+        dist.barrier(group=world)
     for order, index in enumerate(indices, 1):
         if epoch:
             _host_sample(output, rank, index+1, "begin")
@@ -193,12 +203,7 @@ def trial(spec, output, actor, optimizer, pool, ep, status):
                        reward=report["correct"]/1024, tokens_s=report["tokens"]/report["batch_s"])
             if order % 10 == 0:
                 evaluate(engine, rows, world, test, output, order, history, status)
-            if not rank:
-                try:
-                    make_report(output)
-                except (OSError, ValueError, ArithmeticError) as exc:
-                    # The management host rebuilds the dashboard from the audited records after cleanup.
-                    status("report_warning", batch=order, message=str(exc))
+            snapshot()
             dist.barrier(group=world)
     engine.release()
     if not rank:

@@ -96,3 +96,24 @@ class TestMetrics(unittest.TestCase):
                 values = list(csv.DictReader(stream))
             self.assertEqual(values[0]["cpu_math_slow_rank"], "255")
             self.assertNotIn("@@DATA@@", (root/"report.html").read_text(encoding="utf-8"))
+
+    def test_interrupted_before_and_after_first_batch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with self.assertRaisesRegex(ValueError, "No completed"):
+                make_report(root, interrupted=True)
+            (root/"evaluation.json").write_text(json.dumps([dict(batch=0, seconds=90, reward=.71)]))
+            snapshot = make_report(root)
+            self.assertEqual(snapshot["state"], "snapshot")
+            result = make_report(root, 130, interrupted=True)
+            self.assertEqual((result["batches"], result["evaluations"], result["state"]), (0, 1, "interrupted"))
+            self.assertIsNone(result["mean_abs_logp"])
+            self.assertIsNone(result["train_reward"])
+            self.assertFalse((root/"metrics.csv").exists())
+            self.assertTrue((root/"report.html").is_file())
+            (root/"steps.json").write_text(json.dumps([_report(1)]))
+            (root/"adam_profile-1.json").write_text(json.dumps([dict(cpu_math=3)]*256))
+            result = make_report(root, 320, interrupted=True)
+            self.assertEqual((result["batches"], result["responses"], result["state"]), (1, 1024, "interrupted"))
+            self.assertEqual(result["test_reward"], .71)
+            self.assertTrue((root/"metrics.csv").is_file())

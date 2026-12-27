@@ -40,8 +40,9 @@ def _csv(path, rows):
         write(path, "\ufeff"+stream.getvalue())
 
 
-def make_report(output, wall_s=None):
-    records = json.loads((output/"steps.json").read_bytes())
+def make_report(output, wall_s=None, *, interrupted=False):
+    steps = output/"steps.json"
+    records = json.loads(steps.read_bytes()) if steps.exists() else []
     evaluation = output/"evaluation.json"
     tests = json.loads(evaluation.read_bytes()) if evaluation.exists() else []
     rows = []
@@ -59,23 +60,27 @@ def make_report(output, wall_s=None):
         if stage.exists():
             row.update(profile_summary(stage))
         rows.append(row)
-    if not rows:
-        raise ValueError("No complete batches")
+    if not rows and not tests:
+        raise ValueError("No completed evaluation or training batch")
     _csv(output/"metrics.csv", rows)
     _csv(output/"test_rewards.csv", tests)
     seconds = sum(r["batch_s"] for r in rows)
     tokens = sum(r["tokens"] for r in rows)
     count = sum(r["responses"] for r in rows)
-    summary = dict(batches=len(rows), updates=sum(r["updated"] for r in rows), responses=count,
-                   tokens=tokens, train_reward=sum(r["correct"] for r in rows)/count,
+    complete = ([r["batch"] for r in rows] == list(range(1, 51))
+                and [e["batch"] for e in tests] == list(range(0, 51, 10)))
+    state = "interrupted" if interrupted else "complete" if complete and wall_s else "snapshot"
+    summary = dict(state=state, batches=len(rows), evaluations=len(tests),
+                   updates=sum(r["updated"] for r in rows), responses=count,
+                   tokens=tokens, train_reward=sum(r["correct"] for r in rows)/count if count else None,
                    test_reward=tests[-1]["reward"] if tests else None,
                    batch_total_s=seconds, evaluation_s=sum(t["seconds"] for t in tests),
-                   wall_s=wall_s, tokens_s=tokens/seconds,
-                   job_tokens_s=tokens/wall_s if wall_s else None,
-                   mean_abs_logp=sum(r["mean_abs_logp"]*r["tokens"] for r in rows)/tokens,
-                   max_abs_logp=max(r["max_abs_logp"] for r in rows),
-                   logp_rmse=(sum(r["logp_rmse"]**2*r["tokens"] for r in rows)/tokens)**.5,
-                   peak_gib=max(r["max_peak_gib"] for r in rows),
+                   wall_s=wall_s, tokens_s=tokens/seconds if seconds else None,
+                   job_tokens_s=tokens/wall_s if wall_s and count else None,
+                   mean_abs_logp=sum(r["mean_abs_logp"]*r["tokens"] for r in rows)/tokens if tokens else None,
+                   max_abs_logp=max((r["max_abs_logp"] for r in rows), default=None),
+                   logp_rmse=(sum(r["logp_rmse"]**2*r["tokens"] for r in rows)/tokens)**.5 if tokens else None,
+                   peak_gib=max((r["max_peak_gib"] for r in rows), default=None),
                    publish_sync_s=sum(r["publish_sync_s"] for r in rows))
     doc = json.dumps(dict(summary=summary, train=rows, test=tests), allow_nan=False, indent=1)
     write(output/"metrics.json", doc)
@@ -89,6 +94,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--wall-s", type=float)
+    parser.add_argument("--interrupted", action="store_true")
     args = parser.parse_args()
-    print("FLASH report", json.dumps(make_report(args.output, args.wall_s)))
+    print("FLASH report", json.dumps(make_report(args.output, args.wall_s, interrupted=args.interrupted)))
     print("Report", (args.output/"report.html").resolve())
